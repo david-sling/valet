@@ -57,6 +57,7 @@ mod tests {
             grants: vec![],
             feed,
             prompts: vec![],
+            running: vec![],
             jobs: vec![],
             source: None,
         }
@@ -74,6 +75,7 @@ mod tests {
             output: Some("secret contents".into()),
             diff: Some(vec!["+x".into()]),
             note: None,
+            took_ms: None,
         }]);
         let r = record(&s, "0.1.1", 9, None).unwrap();
         let text = r.to_string();

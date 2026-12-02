@@ -55,6 +55,8 @@ pub enum FeedItem {
         diff: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took_ms: Option<i64>,
     },
 }
 
@@ -75,6 +77,15 @@ pub struct PromptView {
     pub output: Option<String>,
     pub output_next: Option<usize>,
     pub busy: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningView {
+    pub id: u64,
+    pub tool: String,
+    pub literal: String,
+    pub started_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +113,7 @@ pub struct SessionView {
     pub grants: Vec<Grant>,
     pub feed: Vec<FeedItem>,
     pub prompts: Vec<PromptView>,
+    pub running: Vec<RunningView>,
     pub jobs: Vec<JobView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -131,6 +143,7 @@ struct Session {
     view: SessionView,
     token: String,
     prompts: Vec<Prompt>,
+    running: Vec<RunningView>,
     jobs: Vec<Arc<Job>>,
     handling: HashSet<String>,
     stop: CancellationToken,
@@ -315,6 +328,7 @@ impl Manager {
                     view,
                     token: String::new(),
                     prompts: vec![],
+                    running: vec![],
                     jobs: vec![],
                     handling: HashSet::new(),
                     stop: CancellationToken::new(),
@@ -372,6 +386,7 @@ impl Manager {
             .map(|s| {
                 let mut v = s.view.clone();
                 v.prompts = s.prompts.iter().map(|p| p.view.clone()).collect();
+                v.running = s.running.clone();
                 v.jobs = s.jobs.iter().map(|j| j.view()).collect();
                 v
             })
@@ -444,6 +459,7 @@ impl Manager {
             grants: vec![],
             feed: vec![],
             prompts: vec![],
+            running: vec![],
             jobs: vec![],
             source: j.source,
         };
@@ -456,6 +472,7 @@ impl Manager {
                     view: view.clone(),
                     token: j.client_token,
                     prompts: vec![],
+                    running: vec![],
                     jobs: vec![],
                     handling: HashSet::new(),
                     stop: CancellationToken::new(),
@@ -888,8 +905,8 @@ impl Manager {
             Err(e) => entry["rejected"] = json!(e),
         }
         self.log(&id, "action", entry);
-        let (done, literal, diff, method) = match planned {
-            Err(e) => (Some(Done::rejected(e)), a.tool.clone(), None, None),
+        let (done, literal, diff, method, took) = match planned {
+            Err(e) => (Some(Done::rejected(e)), a.tool.clone(), None, None, None),
             Ok(p) => {
                 let diff = match &p.request {
                     Request::WriteFile { content, .. } => {
@@ -898,8 +915,8 @@ impl Manager {
                     }
                     _ => None,
                 };
-                let (done, method) = self.decide_and_run(&id, &a, &p, diff.clone()).await;
-                (done, p.literal.clone(), diff, method)
+                let (done, method, took) = self.decide_and_run(&id, &a, &p, diff.clone()).await;
+                (done, p.literal.clone(), diff, method, took)
             }
         };
         let Some(done) = done else { return };
@@ -924,9 +941,7 @@ impl Manager {
             let mut st = self.lock();
             let n = st.next_id();
             let Some(s) = st.sessions.get_mut(&id) else { return };
-            // checking on a job is logged, but a feed row for every check would bury what the agent actually did
-            let quiet = matches!(a.tool.as_str(), "job_status" | "read_job_output" | "wait_for_job" | "list_jobs") && done.status == "ok";
-            if !quiet {
+            if !(quiet(&a.tool) && done.status == "ok") {
             s.view.feed.push(FeedItem::Action {
                 id: n,
                 at: now_ms(),
@@ -941,6 +956,7 @@ impl Manager {
                 output,
                 diff,
                 note: done.error.clone(),
+                took_ms: took,
             });
             }
             s.token.clone()
@@ -989,25 +1005,25 @@ impl Manager {
         self.relay.result(id, token, aid, body).await.map(|_| ())
     }
 
-    async fn decide_and_run(&self, id: &str, a: &InboxAction, p: &Plan, diff: Option<Vec<String>>) -> (Option<Done>, Option<&'static str>) {
+    async fn decide_and_run(&self, id: &str, a: &InboxAction, p: &Plan, diff: Option<Vec<String>>) -> (Option<Done>, Option<&'static str>, Option<i64>) {
         let (grants, stop, tmp) = {
             let st = self.lock();
-            let Some(s) = st.sessions.get(id) else { return (None, None) };
+            let Some(s) = st.sessions.get(id) else { return (None, None, None) };
             (s.view.grants.clone(), s.stop.clone(), s.tmp.clone())
         };
         if p.unsandboxed && switched_off_running_as_you(&grants) {
-            return (Some(Done::rejected(SANDBOX_ONLY.into())), None);
+            return (Some(Done::rejected(SANDBOX_ONLY.into())), None, None);
         }
         let job = matches!(p.request, Request::StartJob { .. });
         if job && self.running_jobs(id) >= jobs::MAX_RUNNING {
-            return (Some(Done::rejected(format!("{} jobs are already running in this session. Wait for one to finish or stop one first.", jobs::MAX_RUNNING))), None);
+            return (Some(Done::rejected(format!("{} jobs are already running in this session. Wait for one to finish or stop one first.", jobs::MAX_RUNNING))), None, None);
         }
         // a background job asks every time, whatever the session already allows: it keeps running once it is allowed
         let asked = if job { p.needs.clone() } else { decide(p.risk, &p.needs, &grants, now_ms()) };
         if let Request::WriteFile { base_hash, .. } = &p.request {
             let current = p.path.as_deref().map(tools::file_hash);
             if !matches!(current, Some(Ok(ref h)) if h == base_hash) {
-                return (Some(Done::rejected(format!("{} changed after it was last read. Read it again first.", p.literal))), None);
+                return (Some(Done::rejected(format!("{} changed after it was last read. Read it again first.", p.literal))), None, None);
             }
         }
         let mut method = None;
@@ -1018,7 +1034,7 @@ impl Manager {
             {
                 let mut st = self.lock();
                 let n = st.next_id();
-                let Some(s) = st.sessions.get_mut(id) else { return (None, None) };
+                let Some(s) = st.sessions.get_mut(id) else { return (None, None, None) };
                 s.prompts.push(Prompt {
                     view: PromptView {
                         id: format!("p{n}"),
@@ -1047,10 +1063,10 @@ impl Manager {
                 _ = stop.cancelled() => None,
             };
             match answer {
-                None => return (None, None),
+                None => return (None, None, None),
                 Some(Answer::Deny) => {
                     self.log(id, "decision", json!({ "action_id": a.action_id, "allowed": false, "confirmed": "click", "needs": asked }));
-                    return (Some(Done { status: "denied", output: None, error: None }), Some("click"));
+                    return (Some(Done { status: "denied", output: None, error: None }), Some("click"), None);
                 }
                 Some(Answer::Allow { scope, method: m }) => {
                     self.log(id, "decision", json!({ "action_id": a.action_id, "allowed": true, "confirmed": m, "scope": scope, "needs": asked }));
@@ -1061,7 +1077,24 @@ impl Manager {
                 }
             }
         }
+        let shown = (!quiet(&a.tool)).then(|| {
+            let mut st = self.lock();
+            let n = st.next_id();
+            let s = st.sessions.get_mut(id)?;
+            s.running.push(RunningView { id: n, tool: a.tool.clone(), literal: p.literal.clone(), started_at: now_ms() });
+            Some(n)
+        }).flatten();
+        if shown.is_some() {
+            self.changed();
+        }
+        let began = Instant::now();
         let mut done = self.execute(id, p, &approved, &tmp, &stop).await;
+        let took = began.elapsed().as_millis() as i64;
+        if let Some(n) = shown {
+            if let Some(s) = self.lock().sessions.get_mut(id) {
+                s.running.retain(|r| r.id != n);
+            }
+        }
         if let (true, Some(d)) = (check, &done) {
             let text = d.output.as_ref().map(|v| output_text(&a.tool, v)).filter(|t| !t.is_empty()).or(d.error.clone()).unwrap_or_default();
             let sent = self.hold(id, a, p, text, &stop).await;
@@ -1069,7 +1102,7 @@ impl Manager {
                 self.log(id, "decision", json!({ "action_id": a.action_id, "on": "output", "allowed": sent, "confirmed": "click" }));
             }
             match sent {
-                None => return (None, None),
+                None => return (None, None, None),
                 Some(false) => done = Some(Done { status: "denied", output: None, error: Some("The output was checked and not sent.".into()) }),
                 Some(true) => {}
             }
@@ -1080,7 +1113,7 @@ impl Manager {
             }
             d
         });
-        (done, method)
+        (done, method, Some(took))
     }
 
     async fn hold(&self, id: &str, a: &InboxAction, p: &Plan, output: String, stop: &CancellationToken) -> Option<bool> {
@@ -1310,6 +1343,12 @@ fn start_entry(v: &SessionView, ends_at: i64) -> Value {
     entry
 }
 
+
+// checking on a job is logged, but a feed row for every check would bury what the agent actually did
+fn quiet(tool: &str) -> bool {
+    matches!(tool, "job_status" | "read_job_output" | "wait_for_job" | "list_jobs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1376,6 +1415,7 @@ mod tests {
             grants: vec![],
             feed: vec![],
             prompts: vec![],
+            running: vec![],
             jobs: vec![],
             source: None,
         };
@@ -1407,6 +1447,7 @@ mod tests {
                 grants: vec![],
                 feed: vec![],
                 prompts: vec![],
+                running: vec![],
                 jobs: vec![],
                 source: None,
             };
@@ -1536,6 +1577,34 @@ mod tests {
         m.end(&id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), job.ended()).await.expect("the job outlived its session");
         assert_eq!(job.status()["stopped_by"], "session");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local relay in VALET_TEST_RELAY"]
+    async fn a_command_shows_while_it_runs_and_then_how_long_it_took() {
+        let base = std::env::var("VALET_TEST_RELAY").expect("VALET_TEST_RELAY");
+        let (m, agent) = live_session(&base, json!([]), true).await;
+        let aid = agent.act("run_command", json!({ "command": ["/bin/sleep", "1.5"] })).await;
+        let p = prompt(&m).await;
+        m.answer(&p.id, true, Some(p.scopes[0])).await.unwrap();
+        let mut shown = vec![];
+        for _ in 0..20 {
+            shown = m.snapshot()[0].running.clone();
+            if !shown.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!((shown.len(), shown[0].literal.as_str()), (1, p.literal.as_str()), "{shown:?}");
+        assert_eq!(agent.result(&aid).await["status"], "approved");
+        let s = m.snapshot().remove(0);
+        assert!(s.running.is_empty());
+        let took = s.feed.iter().rev().find_map(|f| match f {
+            FeedItem::Action { took_ms, .. } => *took_ms,
+            _ => None,
+        });
+        assert!(took.is_some_and(|t| (1500..10_000).contains(&t)), "{took:?}");
+        m.end_all().await;
     }
 
     #[tokio::test]

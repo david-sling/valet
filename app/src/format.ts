@@ -38,6 +38,13 @@ export function day(t: number) {
 export const RUN_AS_YOU_RISK =
   `Commands run as you, outside the sandbox: each can read and change any of your files, use the internet and install software, whatever else is switched off. You confirm each one with ${PLATFORM.verify}.`
 
+export function took(ms: number, whole = false) {
+  if (ms < 1000 && !whole) return `${ms} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 && !whole ? 1 : 0)} s`
+  const s = Math.floor(ms / 1000)
+  return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`
+}
+
 export const minutes = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`
 
 const VERBS: Record<string, string> = {

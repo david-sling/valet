@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Grant } from '@valet/protocol'
-import { KINDS, PLATFORM, SESSION_MINUTES, hhmm, clock, day, describe, minutes, RUN_AS_YOU_RISK } from '../format'
+import { KINDS, PLATFORM, SESSION_MINUTES, hhmm, clock, day, describe, minutes, took, RUN_AS_YOU_RISK } from '../format'
 import { RiskBars } from './RiskBars'
 import { Fingerprint } from './ApprovalPrompt'
 import { Diff, DiffStat } from './Diff'
 import { ExportButton } from './ExportButton'
 import { MoreMenu } from './MoreMenu'
 import { OutcomeChart, type Slice } from './OutcomeChart'
-import type { FeedItem, Job, JobOutput, Outcome, Settings } from '../api'
+import type { FeedItem, Job, JobOutput, Outcome, Running, Settings } from '../api'
 
 export type PastSession = {
   id: string
@@ -580,6 +580,7 @@ export function Live({
   feed,
   grants,
   jobs,
+  running,
   requests,
   onToggle,
   onStopJob,
@@ -592,6 +593,7 @@ export function Live({
   requests: React.ReactNode[]
   grants: Grant[]
   jobs: Job[]
+  running: Running[]
   onToggle: (id: string) => void
   onStopJob: (id: string) => void
   readJob: ReadJob
@@ -602,7 +604,7 @@ export function Live({
   useLayoutEffect(() => {
     const el = activity.current
     if (el && pinned.current) el.scrollTop = el.scrollHeight
-  }, [feed.length, requests.length])
+  }, [feed.length, requests.length, running.length])
 
   return (
     <div className="page live">
@@ -618,8 +620,11 @@ export function Live({
         >
           <h2 className="m-label">Activity</h2>
           <Feed items={feed} initial={vendor[0]}>
+            {running.map((r) => (
+              <RunningRow key={r.id} item={r} initial={vendor[0]} />
+            ))}
             {requests}
-            {feed.length <= 1 && !requests.length && (
+            {feed.length <= 1 && !requests.length && !running.length && (
               <li className="empty">
                 Waiting for {vendor}. Anything outside your permissions will ask you first.
               </li>
@@ -794,6 +799,31 @@ function OutcomeIcon({ outcome, method }: { outcome: Outcome; method?: string })
   )
 }
 
+function RunningRow({ item, initial }: { item: Running; initial: string }) {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const ms = Math.max(0, now - item.startedAt)
+  return (
+    <li className="feed-row is-running">
+      <span className="tile" aria-hidden="true">
+        {initial}
+      </span>
+      <div>
+        <p className="feed-head">
+          <b>{item.tool}</b>
+          <span className="spinner" role="img" aria-label="Running" />
+          <span className="feed-took">Running · {ms < 1000 ? 'just started' : took(Math.floor(ms / 1000) * 1000, true)}</span>
+          <time>{clock(item.startedAt)}</time>
+        </p>
+        <code className="feed-literal">{item.literal}</code>
+      </div>
+    </li>
+  )
+}
+
 function FeedRow({ item, initial }: { item: Extract<FeedItem, { type: 'action' }>; initial: string }) {
   const [open, setOpen] = useState(false)
   return (
@@ -805,6 +835,11 @@ function FeedRow({ item, initial }: { item: Extract<FeedItem, { type: 'action' }
         <p className="feed-head">
           <b>{item.tool}</b>
           <OutcomeIcon outcome={item.outcome} method={item.method} />
+          {item.tookMs !== undefined && (
+            <span className="feed-took" title="How long it ran">
+              {took(item.tookMs)}
+            </span>
+          )}
           <time>{clock(item.at)}</time>
         </p>
         <code className="feed-literal">

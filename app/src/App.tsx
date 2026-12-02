@@ -284,6 +284,7 @@ export function App() {
                 feed={shown.feed}
                 grants={shown.grants}
                 jobs={shown.jobs}
+                running={shown.running ?? []}
                 onStopJob={(job) => void attempt(api.stopJob(shown.id, job)).catch(() => undefined)}
                 readJob={(job) => api.jobOutput(shown.id, job)}
                 onToggle={(gid) => {

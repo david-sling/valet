@@ -190,6 +190,7 @@ impl Store {
                         grants: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
                         feed: vec![],
                         prompts: vec![],
+                        running: vec![],
                         jobs: vec![],
                         source: r.get(14)?,
                     },
@@ -241,6 +242,7 @@ mod tests {
             grants: vec![],
             feed: vec![],
             prompts: vec![],
+            running: vec![],
             jobs: vec![],
             source: None,
         }
@@ -275,6 +277,7 @@ mod tests {
             output: Some("secret contents".into()),
             diff: Some(vec!["+secret".into()]),
             note: None,
+            took_ms: Some(1234),
         };
         store.save(&view(Phase::Live), &[action]).unwrap();
         let mut ended = view(Phase::Ended);
@@ -285,8 +288,8 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].ended_by.as_deref(), Some("client"));
-        let FeedItem::Action { output, diff, literal, .. } = &loaded[0].feed[0] else { panic!("no action") };
-        assert_eq!((output, diff, literal.as_str()), (&None, &None, "~/notes.txt"));
+        let FeedItem::Action { output, diff, literal, took_ms, .. } = &loaded[0].feed[0] else { panic!("no action") };
+        assert_eq!((output, diff, literal.as_str(), *took_ms), (&None, &None, "~/notes.txt", Some(1234)));
     }
 
     #[test]
