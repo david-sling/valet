@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { SCOPE_LABEL } from '@valet/protocol/policy'
 import type { Scope } from '@valet/protocol'
-import { VERB, describe } from '../format'
+import { PLATFORM, VERB, describe } from '../format'
 import { RiskBars } from './RiskBars'
 import { Diff, DiffStat } from './Diff'
 import { SplitButton } from './SplitButton'
+import { CommandSentence } from './CommandSentence'
 import { api, type Prompt } from '../api'
 
 const RIDGES = [
@@ -18,7 +19,7 @@ const RIDGES = [
 
 export function Fingerprint() {
   return (
-    <svg className="fingerprint" viewBox="0 0 24 24" aria-label="with Touch ID">
+    <svg className="fingerprint" viewBox="0 0 24 24" aria-label={`with ${PLATFORM.verify}`}>
       {RIDGES.map((d) => (
         <path key={d} d={d} />
       ))}
@@ -27,7 +28,7 @@ export function Fingerprint() {
 }
 
 // A request waits until the person answers or the session ends. Focus starts on Deny; Escape denies. Allow is
-// disabled for the first 600 ms, and for high and critical risk the app asks macOS for Touch ID itself.
+// disabled for the first 600 ms, and for high and critical risk the app asks the system itself (Touch ID or Windows Hello).
 export function ApprovalPrompt({
   vendor,
   prompt,
@@ -61,7 +62,10 @@ export function ApprovalPrompt({
   const allowLabel =
     scope === 'once' ? 'Allow once' : scope === 'check' ? 'Allow, check output' : `Allow for ${SCOPE_LABEL[scope].toLowerCase()}`
   const fingerprint = <Fingerprint />
-  const extra = prompt.needs.filter((n) => n.scope !== prompt.program && !prompt.literal.includes(n.scope))
+  const outside = prompt.needs.some((n) => n.kind === 'Run level')
+  const extra = prompt.needs.filter(
+    (n) => n.kind !== 'Run level' && n.scope !== prompt.program && !prompt.literal.includes(n.scope),
+  )
   const guarded = prompt.needs.find((n) => n.protectedLabel)?.protectedLabel
   const clock = <span className="request-clock">{waited < 1 ? 'Asked just now' : `Asked ${waited} min ago`}</span>
 
@@ -95,12 +99,27 @@ export function ApprovalPrompt({
           <span>Their reason</span>
           <p>{prompt.reason}</p>
         </div>
+        {outside && prompt.output === null && (
+          <p className="warning-note">
+            This runs as you, outside Valet's sandbox. It can read and change any of your files, use the internet and
+            install software. Allow it only if you're sure of the command.
+          </p>
+        )}
+        {prompt.tool === 'start_job' && (
+          <p className="warning-note">
+            This keeps running in the background after you allow it, until it finishes, you stop it, or the session
+            ends. It shows under Background jobs, where you can stop it at any time.
+          </p>
+        )}
         <div className="action-block">
           <div className="literal-row">
             <code className="literal">{prompt.literal}</code>
             {guarded && <span className="guarded">{guarded}</span>}
             {prompt.diff && <DiffStat lines={prompt.diff} />}
           </div>
+          {(prompt.tool === 'run_command' || prompt.tool === 'start_job') && prompt.output === null && (
+            <CommandSentence command={prompt.literal} />
+          )}
           {prompt.diff && <Diff lines={prompt.diff} />}
           {prompt.output !== null && <HeldOutput prompt={prompt} />}
           {(prompt.program || extra.length > 0) && (
@@ -142,7 +161,7 @@ export function ApprovalPrompt({
                 <path key={d} d={d} />
               ))}
             </svg>
-            Confirm with Touch ID to allow
+            Confirm with {PLATFORM.verify} to allow
           </div>
         ) : (
           <div className="request-actions">

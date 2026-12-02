@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -7,7 +8,7 @@ import { keys } from '../keys'
 import { closeRedis, getRedis } from '../redis'
 import * as A from '../handlers/actions'
 import * as S from '../handlers/sessions'
-import { closedKey, idSlot, loadBinding } from './binding'
+import { closedKey, handleSlot, idSlot, loadBinding } from './binding'
 import { handleMcp } from './server'
 import { newMcpSessionId } from './session-id'
 import type { Params } from '../http'
@@ -124,27 +125,64 @@ describe.skipIf(!process.env.TEST_REDIS_URL)('MCP server against a local Redis',
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual([
       'end_session',
+      'job_status',
       'list_dir',
+      'list_jobs',
       'list_processes',
       'read_file',
+      'read_job_output',
       'run_command',
+      'start_job',
       'start_session',
+      'stop_job',
       'tail_log',
       'wait_for_action',
+      'wait_for_job',
       'wait_for_session',
       'write_file',
     ])
     const by = Object.fromEntries(tools.map((t) => [t.name, t]))
     for (const t of tools) expect(t.description).toBeTruthy()
-    for (const name of ['read_file', 'tail_log', 'list_dir', 'list_processes']) {
+    for (const name of ['read_file', 'tail_log', 'list_dir', 'list_processes', 'job_status', 'read_job_output', 'wait_for_job', 'list_jobs']) {
       expect(by[name].annotations).toMatchObject({ readOnlyHint: true })
       expect(by[name].inputSchema.required).toContain('reason')
     }
-    for (const name of ['run_command', 'write_file']) {
+    for (const name of ['run_command', 'write_file', 'start_job', 'stop_job']) {
       expect(by[name].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true })
       expect(by[name].inputSchema.required).toContain('reason')
     }
     expect(by.read_file.description).toMatch(/untrusted|not instructions/i)
+    // the two lines the person reads before letting anyone in are the user's to give
+    expect(by.start_session.description).toMatch(/ask them before calling this/i)
+    for (const field of ['name', 'purpose'])
+      expect((by.start_session.inputSchema.properties as Record<string, { description: string }>)[field].description).toMatch(/do not guess/i)
+  })
+
+  it('points every tool at a card, and lets a card call only what touches nothing on the Mac', async () => {
+    const { client } = await connect()
+    const { tools } = await client.listTools()
+    const ui = (t: { _meta?: unknown }) => (t._meta as { ui: { resourceUri: string; visibility: string[] } }).ui
+    for (const t of tools) {
+      const session = ['start_session', 'wait_for_session', 'end_session'].includes(t.name)
+      expect(ui(t).resourceUri).toBe(session ? 'ui://valet/session' : 'ui://valet/action')
+      const fromCard = ['wait_for_session', 'end_session', 'wait_for_action'].includes(t.name)
+      expect(ui(t).visibility).toEqual(fromCard ? ['model', 'app'] : ['model'])
+    }
+  })
+
+  it('serves both cards, filled in and pointed at its own origin', async () => {
+    const { client } = await connect()
+    const { resources } = await client.listResources()
+    expect(resources.map((r) => r.uri).sort()).toEqual(['ui://valet/action', 'ui://valet/session'])
+    for (const kind of ['session', 'action']) {
+      const { contents } = await client.readResource({ uri: `ui://valet/${kind}` })
+      const [card] = contents as { mimeType?: string; text?: string; _meta?: { ui: { csp: { resourceDomains: string[] } } } }[]
+      expect(card.mimeType).toBe('text/html;profile=mcp-app')
+      expect(card.text).toContain(`const KIND = '${kind}'`)
+      expect(card.text).toContain("from 'http://localhost:3000/mcp-app.js'")
+      expect(card.text).not.toMatch(/\{\{\w+\}\}/)
+      expect(card._meta!.ui.csp.resourceDomains).toEqual(['http://localhost:3000'])
+    }
   })
 
   it('runs a session start to end, recording that it came through MCP', async () => {
@@ -295,8 +333,7 @@ describe.skipIf(!process.env.TEST_REDIS_URL)('MCP server against a local Redis',
     const first = await coldId()
     const started = await (await call('start_session', START, first, CALLER)).json()
     expect(started.result.structuredContent.state).toBe('invited')
-    // nothing for the model to carry: the session is reachable without anything coming back in the result
-    expect(JSON.stringify(started)).not.toContain('session_handle')
+    expect(started.result.structuredContent.session).toMatch(/^[A-Za-z0-9_-]{43}$/)
 
     // next turn: a brand new id, and only the caller's own name to go on
     const next = await coldId()
@@ -321,9 +358,55 @@ describe.skipIf(!process.env.TEST_REDIS_URL)('MCP server against a local Redis',
     }
   })
 
+  it('finds the session by the handle the agent carried when nothing else lasted', async () => {
+    const first = await coldId()
+    const started = await (await call('start_session', START, first)).json()
+    const session = started.result.structuredContent.session
+    expect(session).toMatch(/^[A-Za-z0-9_-]{43}$/)
+
+    const next = await coldId()
+    expect((await (await call('wait_for_session', {}, next)).json()).result.structuredContent.error.code).toBe('not_found')
+
+    const found = await (await call('wait_for_session', { session }, next)).json()
+    expect(found.result.structuredContent.state).toBe('invited')
+  })
+
+  it('reaches no session but its own', async () => {
+    const first = await coldId()
+    await call('start_session', START, first)
+    const madeUp = Buffer.from(randomBytes(32)).toString('base64url')
+    const r = await (await call('wait_for_session', { session: madeUp }, await coldId())).json()
+    expect(r.result.structuredContent.error.code).toBe('not_found')
+  })
+
+  it("prefers the connection's own session over a handle pointing elsewhere", async () => {
+    const first = await coldId()
+    await call('start_session', START, first)
+    const second = await coldId()
+    const elsewhere = (await (await call('start_session', START, second)).json()).result.structuredContent.session
+
+    const redis = await getRedis()
+    const mine = (await loadBinding(redis, idSlot(first)))!.sessionId
+    const theirs = (await loadBinding(redis, handleSlot(elsewhere)))!.sessionId
+    expect(mine).not.toBe(theirs)
+
+    await call('end_session', { session: elsewhere }, first)
+    expect(await redis.hGet(keys.session(mine), 'state')).toBe('ended')
+    expect(await redis.hGet(keys.session(theirs), 'state')).toBe('invited')
+  })
+
+  it('tells a client that already has a session rather than opening a second', async () => {
+    const first = await coldId()
+    const session = (await (await call('start_session', START, first)).json()).result.structuredContent.session
+    const again = await (await call('start_session', { ...START, session }, await coldId())).json()
+    expect(again.result.structuredContent.error.code).toBe('conflict')
+  })
+
   it('does not promise tool list changes it has no way to send', async () => {
     const r = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: INIT })
-    expect((await r.json()).result.capabilities.tools.listChanged).toBe(false)
+    const capabilities = (await r.json()).result.capabilities
+    expect(capabilities.tools.listChanged).toBe(false)
+    expect(capabilities.resources.listChanged).toBe(false)
     // the GET stream is served, but a fresh server per request has nothing to push down it
   })
 
@@ -480,16 +563,16 @@ describe.skipIf(!process.env.TEST_REDIS_URL)('MCP server against a local Redis',
   it('takes only the access each kind of starting permission has, and says which in the description', async () => {
     const { client } = await connect()
     const need = (kind: string, access: string, scope: string) => ({ kind, access, scope, risk: 'low' })
-    for (const wrong of [need('Files', 'list', '~/Desktop'), need('Programs', 'read', '/usr/bin/uname'), need('Processes', 'read', 'all'), need('Network', 'read', '*')]) {
+    for (const wrong of [need('Files', 'list', '~/Desktop'), need('Programs', 'read', '/usr/bin/uname'), need('Processes', 'read', 'all'), need('Network', 'read', '*'), need('Run level', 'as root', '*')]) {
       const r = await tool(client, 'start_session', { ...START, template: [wrong] })
       expect(r.isError, JSON.stringify(wrong)).toBe(true)
     }
-    const right = [need('Files', 'read', '~/Desktop/**'), need('Programs', 'run', '/usr/bin/uname'), need('Processes', 'list', 'all')]
+    const right = [need('Files', 'read', '~/Desktop/**'), need('Programs', 'run', '/usr/bin/uname'), need('Processes', 'list', 'all'), need('Run level', 'as you', '*')]
     expect((await tool(client, 'start_session', { ...START, template: right })).structuredContent).toMatchObject({ state: 'invited' })
 
     const { tools } = await client.listTools()
     const description = tools.find((t) => t.name === 'start_session')!.description!
-    for (const rule of ['Files (read, write)', 'Processes (list', '/**', 'least']) expect(description).toContain(rule)
+    for (const rule of ['Files (read, write)', 'Processes (list', 'Run level (as you', '/**', 'least']) expect(description).toContain(rule)
   })
 
   it('refuses arguments that break the field rules before anything reaches the person', async () => {

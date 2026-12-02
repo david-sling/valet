@@ -9,8 +9,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::approve;
+use crate::jobs::{self, Job, JobView};
 use crate::audit::{self, Log, Signer};
-use crate::needs::{can_widen, normalise_scope, plan, rate, tilde, Plan, Request};
+use crate::needs::{can_widen, job_of, normalise_scope, plan, rate, tilde, Plan, Request};
 use crate::policy::{decide, grants_from, scopes_for, Scope};
 use crate::relay::{InboxAction, Relay, RelayError};
 use crate::sandbox::{self, Ran};
@@ -101,6 +102,7 @@ pub struct SessionView {
     pub grants: Vec<Grant>,
     pub feed: Vec<FeedItem>,
     pub prompts: Vec<PromptView>,
+    pub jobs: Vec<JobView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -129,6 +131,7 @@ struct Session {
     view: SessionView,
     token: String,
     prompts: Vec<Prompt>,
+    jobs: Vec<Arc<Job>>,
     handling: HashSet<String>,
     stop: CancellationToken,
     tmp: PathBuf,
@@ -212,7 +215,24 @@ fn page(s: &str, from: usize) -> Page {
 
 fn feed_output(tool: &str, v: &Value) -> Option<String> {
     let text = output_text(tool, v);
+    if text.is_empty() && tool == "run_command" {
+        // Without this a command that printed nothing looks exactly like one still waiting for its result
+        return Some(match v["exit_code"].as_i64() {
+            Some(0) => "Finished without printing anything.".into(),
+            Some(code) => format!("Exited with code {} without printing anything.", exit_code_text(code)),
+            None => "Finished without printing anything.".into(),
+        });
+    }
     (!text.is_empty()).then(|| clip(&text, FEED_OUTPUT))
+}
+
+// Windows reports a crash or a failed start as an NTSTATUS, which reads far better in hex (0xC0000142) than as -1073741502
+fn exit_code_text(code: i64) -> String {
+    if cfg!(windows) && (code as i32) < 0 {
+        format!("0x{:08X}", code as i32 as u32)
+    } else {
+        code.to_string()
+    }
 }
 
 fn output_text(tool: &str, v: &Value) -> String {
@@ -232,6 +252,8 @@ fn output_text(tool: &str, v: &Value) -> String {
             .map(|ps| ps.iter().map(|p| format!("{} {}", p["pid"], p["name"].as_str().unwrap_or_default())).collect::<Vec<_>>().join("\n"))
             .unwrap_or_default(),
         "write_file" => format!("wrote {} bytes", v["bytes"]),
+        "start_job" => format!("Running in the background as job {}", v["job_id"].as_str().unwrap_or_default()),
+        "stop_job" => format!("Job {} stopped", v["job_id"].as_str().unwrap_or_default()),
         _ => String::new(),
     }
 }
@@ -245,16 +267,40 @@ fn offered(risk: Risk, needs: &[Need]) -> Vec<Scope> {
     scopes
 }
 
+fn blocked_error(grants: &[Grant]) -> String {
+    let mut e = "sandbox: the command tried to use something this session doesn't allow. Ask for it with a structured tool, or ask your user.".to_string();
+    if !switched_off_running_as_you(grants) {
+        let verify = if cfg!(windows) { "Windows Hello" } else { "Touch ID" };
+        e.push_str(&format!(" If the command can't work in the sandbox at all, you can send it again with unsandboxed: true; the person confirms that with {verify}."));
+    }
+    e
+}
+
+const SANDBOX_ONLY: &str = "The person keeps this session in the sandbox, so commands can't run outside it. Use a structured tool or a program that runs in the sandbox, or ask your user; only the person can switch on Run as you.";
+
+// The person switching Run as you off settles it: requests to run outside the sandbox stop at once instead of asking.
+// A session that never proposed it can still ask, one command at a time.
+fn switched_off_running_as_you(grants: &[Grant]) -> bool {
+    let levels: Vec<&Grant> = grants.iter().filter(|g| g.need.kind == Kind::RunLevel).collect();
+    !levels.is_empty() && levels.iter().all(|g| !g.on)
+}
+
 fn widens_safely(needs: &[Need]) -> bool {
     needs.iter().filter(|n| n.kind == Kind::Files).all(|n| can_widen(&n.scope))
 }
 
 fn session_tmp(id: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
     let dir = std::env::temp_dir().join(format!("valet-{short}-{}", now_ms()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    std::fs::canonicalize(dir)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    // %TEMP% is inside the person's profile, which only they can open
+    #[cfg(windows)]
+    std::fs::create_dir(&dir)?;
+    crate::needs::real(&dir)
 }
 
 impl Manager {
@@ -269,6 +315,7 @@ impl Manager {
                     view,
                     token: String::new(),
                     prompts: vec![],
+                    jobs: vec![],
                     handling: HashSet::new(),
                     stop: CancellationToken::new(),
                     tmp: PathBuf::new(),
@@ -325,6 +372,7 @@ impl Manager {
             .map(|s| {
                 let mut v = s.view.clone();
                 v.prompts = s.prompts.iter().map(|p| p.view.clone()).collect();
+                v.jobs = s.jobs.iter().map(|j| j.view()).collect();
                 v
             })
             .collect()
@@ -396,6 +444,7 @@ impl Manager {
             grants: vec![],
             feed: vec![],
             prompts: vec![],
+            jobs: vec![],
             source: j.source,
         };
         {
@@ -407,6 +456,7 @@ impl Manager {
                     view: view.clone(),
                     token: j.client_token,
                     prompts: vec![],
+                    jobs: vec![],
                     handling: HashSet::new(),
                     stop: CancellationToken::new(),
                     tmp,
@@ -565,6 +615,7 @@ impl Manager {
             s.view.ended_at = Some(now_ms());
             s.view.ended_by = by.clone();
             s.stop.cancel();
+            let ending: Vec<Arc<Job>> = s.jobs.iter().filter(|j| j.running()).cloned().collect();
             s.prompts.clear();
             s.view.grants.iter_mut().for_each(|g| g.on = false);
             let tmp = s.tmp.clone();
@@ -579,6 +630,12 @@ impl Manager {
                     _ => "The session ended".to_string(),
                 };
                 st.event(id, text);
+                for j in &ending {
+                    j.stop("session");
+                    let mut facts = j.facts();
+                    facts["state"] = json!("stopped");
+                    st.log(id, "job.end", facts);
+                }
                 st.log(id, "session.end", json!({ "ended_at": ended_at, "ended_by": by }));
                 // signing is the last thing the log holds still for; the upload happens after, out of the way
                 if let (Some(signer), Some(s)) = (&self.signer, st.sessions.get(id)) {
@@ -594,9 +651,29 @@ impl Manager {
                     let _ = store.forget(id);
                 }
             }
-            tmp
+            (tmp, ending)
         };
-        let _ = std::fs::remove_dir_all(tmp);
+        // the sweep finds what a run left behind by its tag files, so they stay until everything has been stopped:
+        // the jobs, and a command still running, which takes two seconds to stop
+        let (tmp, ending) = tmp;
+        let clear = move || {
+            if tmp.is_absolute() {
+                let _ = std::fs::remove_dir_all(sandbox::tags_dir(&tmp));
+            }
+            let _ = std::fs::remove_dir_all(tmp);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    for j in ending {
+                        j.ended().await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    clear();
+                });
+            }
+            Err(_) => clear(),
+        }
         self.changed();
         if let Some((token, log)) = sealed {
             self.seal(id, token, log);
@@ -712,7 +789,7 @@ impl Manager {
             }
             let p = s.prompts.remove(i);
             if let Some(tx) = p.reply {
-                let _ = tx.send(Answer::Allow { scope, method: "touch_id" });
+                let _ = tx.send(Answer::Allow { scope, method: approve::METHOD });
             }
         }
         self.changed();
@@ -796,6 +873,9 @@ impl Manager {
                 entry["cwd"] = json!(p.cwd.as_deref().map(tilde));
                 entry["needs"] = json!(p.needs);
                 entry["risk"] = json!(p.risk);
+                if p.unsandboxed {
+                    entry["unsandboxed"] = json!(true);
+                }
             }
             Err(e) => entry["rejected"] = json!(e),
         }
@@ -836,17 +916,25 @@ impl Manager {
             let mut st = self.lock();
             let n = st.next_id();
             let Some(s) = st.sessions.get_mut(&id) else { return };
+            // checking on a job is logged, but a feed row for every check would bury what the agent actually did
+            let quiet = matches!(a.tool.as_str(), "job_status" | "read_job_output" | "wait_for_job" | "list_jobs") && done.status == "ok";
+            if !quiet {
             s.view.feed.push(FeedItem::Action {
                 id: n,
                 at: now_ms(),
                 tool: a.tool.clone(),
                 literal,
                 outcome: outcome.into(),
-                method: method.map(|m: &str| if m == "touch_id" { "Touch ID".to_string() } else { "Click".to_string() }),
+                method: method.map(|m: &str| match m {
+                    "touch_id" => "Touch ID".to_string(),
+                    "windows_hello" => "Windows Hello".to_string(),
+                    _ => "Click".to_string(),
+                }),
                 output,
                 diff,
                 note: done.error.clone(),
             });
+            }
             s.token.clone()
         };
         self.changed();
@@ -863,7 +951,23 @@ impl Manager {
         if let Some(m) = method {
             body["method"] = m.into();
         }
-        let _ = self.post(&id, &token, &a.action_id, &body).await;
+        let mut sent = self.post(&id, &token, &a.action_id, &body).await;
+        // A relay older than this app turns back an approval method it doesn't know (windows_hello) with a 400. The
+        // method is optional, so the result goes again without it rather than never reaching the agent.
+        if matches!(&sent, Err(e) if e.status() == Some(400)) && body.get("method").is_some() {
+            if let Some(b) = body.as_object_mut() {
+                b.remove("method");
+            }
+            sent = self.post(&id, &token, &a.action_id, &body).await;
+        }
+        if let Err(e) = sent {
+            // Said where the person can see it: otherwise the agent waits on a result that never comes, and nothing says so
+            let mut st = self.lock();
+            st.log(&id, "result.unsent", json!({ "action_id": a.action_id, "error": e.to_string() }));
+            st.event(&id, format!("This result didn't reach the agent: {e}"));
+            drop(st);
+            self.changed();
+        }
     }
 
     async fn post(&self, id: &str, token: &str, aid: &str, body: &Value) -> Result<(), RelayError> {
@@ -883,7 +987,15 @@ impl Manager {
             let Some(s) = st.sessions.get(id) else { return (None, None) };
             (s.view.grants.clone(), s.stop.clone(), s.tmp.clone())
         };
-        let asked = decide(p.risk, &p.needs, &grants, now_ms());
+        if p.unsandboxed && switched_off_running_as_you(&grants) {
+            return (Some(Done::rejected(SANDBOX_ONLY.into())), None);
+        }
+        let job = matches!(p.request, Request::StartJob { .. });
+        if job && self.running_jobs(id) >= jobs::MAX_RUNNING {
+            return (Some(Done::rejected(format!("{} jobs are already running in this session. Wait for one to finish or stop one first.", jobs::MAX_RUNNING))), None);
+        }
+        // a background job asks every time, whatever the session already allows: it keeps running once it is allowed
+        let asked = if job { p.needs.clone() } else { decide(p.risk, &p.needs, &grants, now_ms()) };
         if let Request::WriteFile { base_hash, .. } = &p.request {
             let current = p.path.as_deref().map(tools::file_hash);
             if !matches!(current, Some(Ok(ref h)) if h == base_hash) {
@@ -909,7 +1021,7 @@ impl Manager {
                         needs: asked.clone(),
                         risk: p.risk,
                         reason: a.reason.clone(),
-                        scopes: offered(p.risk, &asked),
+                        scopes: if job { vec![Scope::Once] } else { offered(p.risk, &asked) },
                         asked_at: now_ms(),
                         diff,
                         output: None,
@@ -1025,17 +1137,123 @@ impl Manager {
         self.mirror(id, token, grants);
     }
 
+    fn running_jobs(&self, id: &str) -> usize {
+        self.lock().sessions.get(id).map_or(0, |s| s.jobs.iter().filter(|j| j.running()).count())
+    }
+
+    fn job(&self, id: &str, job_id: &str) -> Option<Arc<Job>> {
+        self.lock().sessions.get(id)?.jobs.iter().find(|j| j.id == job_id).cloned()
+    }
+
+    fn start_job(&self, id: &str, p: &Plan, approved: &[Need], tmp: &std::path::Path, stop: &CancellationToken) -> Done {
+        let Request::StartJob { command, .. } = &p.request else { return Done::rejected("The request is malformed.".into()) };
+        let Some(program) = p.program.clone() else { return Done::rejected("The request is malformed.".into()) };
+        let grants = self.lock().sessions.get(id).map(|s| s.view.grants.clone()).unwrap_or_default();
+        let spawned = match sandbox::spawn_job(&program, command, p.cwd.as_deref(), &grants, approved, tmp) {
+            Ok(j) => j,
+            Err(e) => return Done { status: "failed", output: None, error: Some(e) },
+        };
+        let job_id = {
+            let mut st = self.lock();
+            format!("j{}", st.next_id())
+        };
+        let me = self.clone();
+        let sid = id.to_string();
+        let job = Job::launch(job_id.clone(), p.literal.clone(), spawned, stop.child_token(), move |j| me.job_ended(&sid, j));
+        let output = job.status();
+        {
+            let mut st = self.lock();
+            st.log(id, "job.start", json!({ "job_id": job_id, "literal": p.literal }));
+            if let Some(s) = st.sessions.get_mut(id) {
+                s.jobs.push(job.clone());
+            }
+        }
+        // new output reaches the window once a second; it isn't saved, since only the job's end goes in the record
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut seen = 0;
+            while job.running() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let now = job.bytes();
+                if now != seen {
+                    seen = now;
+                    (me.emit)(me.snapshot());
+                }
+            }
+        });
+        Done { status: "ok", output: Some(output), error: None }
+    }
+
+    fn job_ended(&self, id: &str, j: &Job) {
+        {
+            let mut st = self.lock();
+            let live = st.sessions.get(id).is_some_and(|s| s.view.phase == Phase::Live);
+            // a session that ended has already logged its jobs' ends and sealed the log
+            if !live {
+                return;
+            }
+            st.log(id, "job.end", j.facts());
+            let v = j.status();
+            let text = match v["state"].as_str() {
+                Some("exited") => format!("Job {} finished with exit code {}", j.id, exit_code_text(v["exit_code"].as_i64().unwrap_or(-1))),
+                _ => match v["stopped_by"].as_str() {
+                    Some("person") => format!("You stopped job {}", j.id),
+                    Some("agent") => format!("The agent stopped job {}", j.id),
+                    _ => format!("Job {} was stopped", j.id),
+                },
+            };
+            st.event(id, text);
+        }
+        self.changed();
+    }
+
+    pub fn job_output(&self, id: &str, job_id: &str) -> Result<Value, String> {
+        Ok(self.job(id, job_id).ok_or("That job isn't in this session.")?.recent())
+    }
+
+    pub async fn stop_job(&self, id: &str, job_id: &str) -> Result<(), String> {
+        let job = self.job(id, job_id).ok_or("That job isn't in this session.")?;
+        job.stop("person");
+        job.ended().await;
+        Ok(())
+    }
+
+    async fn job_request(&self, id: &str, p: &Plan, stop: &CancellationToken) -> Done {
+        let ok = |v: Value| Done { status: "ok", output: Some(v), error: None };
+        if let Request::ListJobs {} = &p.request {
+            let jobs: Vec<Arc<Job>> = self.lock().sessions.get(id).map(|s| s.jobs.clone()).unwrap_or_default();
+            return ok(json!({ "jobs": jobs.iter().map(|j| j.status()).collect::<Vec<_>>() }));
+        }
+        let Some(job_id) = job_of(&p.request) else { return Done::rejected("The request is malformed.".into()) };
+        let Some(job) = self.job(id, job_id) else {
+            return Done::rejected(format!("There's no job {job_id} in this session. list_jobs shows the ones there are."));
+        };
+        match &p.request {
+            Request::JobStatus { .. } => ok(job.status()),
+            Request::ReadJobOutput { from, wait, .. } => ok(job.follow(*from, wait.unwrap_or(0), stop).await),
+            Request::WaitForJob { until, seconds, .. } => ok(job.wait(until.as_deref(), seconds.unwrap_or(jobs::WAIT_DEFAULT), stop).await),
+            Request::StopJob { .. } => {
+                job.stop("agent");
+                let _ = tokio::time::timeout(Duration::from_secs(5), job.ended()).await;
+                ok(job.status())
+            }
+            _ => Done::rejected("The request is malformed.".into()),
+        }
+    }
+
     async fn execute(&self, id: &str, p: &Plan, approved: &[Need], tmp: &std::path::Path, stop: &CancellationToken) -> Option<Done> {
+        if let Request::StartJob { .. } = &p.request {
+            return Some(self.start_job(id, p, approved, tmp, stop));
+        }
+        if matches!(p.request, Request::ListJobs {}) || job_of(&p.request).is_some() {
+            return Some(self.job_request(id, p, stop).await);
+        }
         if let Request::RunCommand { command, .. } = &p.request {
             let grants = self.lock().sessions.get(id).map(|s| s.view.grants.clone()).unwrap_or_default();
             let program = p.program.clone()?;
-            return match sandbox::run(&program, command, p.cwd.as_deref(), &grants, approved, tmp, stop).await {
+            return match sandbox::run(&program, command, p.cwd.as_deref(), &grants, approved, tmp, !p.unsandboxed, stop).await {
                 Ran::Done(v) => Some(Done { status: "ok", output: Some(v), error: None }),
-                Ran::Blocked(v) => Some(Done {
-                    status: "denied",
-                    output: Some(v),
-                    error: Some("sandbox: the command tried to use something this session doesn't allow. Ask for it with a structured tool, or ask your user.".into()),
-                }),
+                Ran::Blocked(v) => Some(Done { status: "denied", output: Some(v), error: Some(blocked_error(&grants)) }),
                 Ran::Failed(e) => Some(Done { status: "failed", output: None, error: Some(e) }),
                 Ran::Stopped => None,
             };
@@ -1116,6 +1334,16 @@ mod tests {
     }
 
     #[test]
+    fn only_switching_run_as_you_off_stops_asking() {
+        let level = |on| Grant { id: "g1".into(), on, source: Source::Proposed, need: crate::needs::run_as_you_need(), expires_at: None };
+        assert!(!switched_off_running_as_you(&[]), "a session that never proposed it may still ask");
+        assert!(!switched_off_running_as_you(&[level(true)]));
+        assert!(switched_off_running_as_you(&[level(false)]));
+        assert!(blocked_error(&[level(true)]).contains("unsandboxed: true"));
+        assert!(!blocked_error(&[level(false)]).contains("unsandboxed"), "never point at a door the person closed");
+    }
+
+    #[test]
     fn the_start_entry_says_where_the_session_came_from() {
         let mut v = SessionView {
             id: "s1".into(),
@@ -1134,6 +1362,7 @@ mod tests {
             grants: vec![],
             feed: vec![],
             prompts: vec![],
+            jobs: vec![],
             source: None,
         };
         let entry = start_entry(&v, 60);
@@ -1164,6 +1393,7 @@ mod tests {
                 grants: vec![],
                 feed: vec![],
                 prompts: vec![],
+                jobs: vec![],
                 source: None,
             };
             store.save(&view, &[]).unwrap();
@@ -1209,6 +1439,120 @@ mod tests {
         panic!("no prompt was raised");
     }
 
+    async fn live_session(base: &str, template: Value, on: bool) -> (Manager, Agent) {
+        let api = format!("{}/api/v1", base.trim_end_matches('/'));
+        let http = crate::relay::http().build().unwrap();
+        let created: Value = http
+            .post(format!("{api}/sessions"))
+            .json(&json!({ "name": "Test vendor", "purpose": "End-to-end test.", "template": template }))
+            .send().await.unwrap().json().await.unwrap();
+        let agent = Agent {
+            http,
+            api,
+            id: created["session_id"].as_str().unwrap_or_else(|| panic!("not created: {created}")).into(),
+            token: created["agent_token"].as_str().unwrap().into(),
+        };
+        let m = Manager::new(Relay::new(base), Arc::new(|_| {}), None, None);
+        let joined = m.join(created["code"].as_str().unwrap()).await.unwrap();
+        let choices: Vec<GrantChoice> = serde_json::from_value(template.as_array().unwrap().iter().map(|n| {
+            let mut n = n.clone();
+            n["on"] = on.into();
+            n
+        }).collect()).unwrap();
+        m.start(&joined.id, choices).await.unwrap();
+        (m, agent)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local relay in VALET_TEST_RELAY"]
+    async fn a_background_job_runs_and_reports_through_the_relay() {
+        let base = std::env::var("VALET_TEST_RELAY").expect("VALET_TEST_RELAY");
+        let sh = json!([{ "kind": "Programs", "access": "run", "scope": "/bin/sh", "risk": "high" }, { "kind": "Programs", "access": "run", "scope": "/bin/sleep", "risk": "medium" }]);
+        let (m, agent) = live_session(&base, sh, true).await;
+        let id = m.snapshot()[0].id.clone();
+
+        // starting one always asks, once only, even with the program already allowed
+        let aid = agent.act("start_job", json!({ "command": ["/bin/sh", "-c", "echo booting; sleep 1; echo ready; sleep 30"] })).await;
+        let p = prompt(&m).await;
+        assert_eq!((p.tool.as_str(), p.scopes.as_slice(), p.risk), ("start_job", &[Scope::Once][..], Risk::High));
+        assert!(m.answer(&p.id, false, None).await.is_ok());
+        assert_eq!(agent.result(&aid).await["status"], "denied");
+
+        // Touch ID can't be pressed in a test, so the approved job is started the way the approval would start it
+        let request = Request::parse("start_job", &json!({ "command": ["/bin/sh", "-c", "echo booting; sleep 1; echo ready; sleep 30"] })).unwrap();
+        let planned = plan(request).unwrap();
+        let (tmp, stop) = {
+            let st = m.lock();
+            let s = st.sessions.get(&id).unwrap();
+            (s.tmp.clone(), s.stop.clone())
+        };
+        let started = m.start_job(&id, &planned, &planned.needs, &tmp, &stop);
+        assert_eq!(started.status, "ok");
+        let job_id = started.output.unwrap()["job_id"].as_str().unwrap().to_string();
+
+        let r = agent.result(&agent.act("wait_for_job", json!({ "job_id": job_id, "until": "ready", "seconds": 10 })).await).await;
+        assert_eq!((r["status"].as_str(), r["output"]["matched"].as_bool()), (Some("ok"), Some(true)), "{r}");
+        assert!(r["output"]["tail"].as_str().unwrap().contains("booting"), "{r}");
+
+        let r = agent.result(&agent.act("read_job_output", json!({ "job_id": job_id })).await).await;
+        assert_eq!(r["output"]["content"], "booting\nready\n", "{r}");
+        let next = r["output"]["next"].clone();
+        let r = agent.result(&agent.act("read_job_output", json!({ "job_id": job_id, "from": next, "wait": 2 })).await).await;
+        assert_eq!((r["output"]["content"].as_str(), r["output"]["state"].as_str()), (Some(""), Some("running")), "nothing new while it sleeps: {r}");
+
+        let r = agent.result(&agent.act("list_jobs", json!({})).await).await;
+        assert_eq!(r["output"]["jobs"][0]["state"], "running", "{r}");
+
+        let r = agent.result(&agent.act("job_status", json!({ "job_id": "j999999" })).await).await;
+        assert_eq!(r["status"], "rejected", "{r}");
+
+        let r = agent.result(&agent.act("stop_job", json!({ "job_id": job_id })).await).await;
+        assert_eq!((r["output"]["state"].as_str(), r["output"]["stopped_by"].as_str()), (Some("stopped"), Some("agent")), "{r}");
+
+        let view = m.snapshot().into_iter().next().unwrap();
+        let checks = view.feed.iter().filter(|f| matches!(f, FeedItem::Action { tool, .. } if tool == "wait_for_job" || tool == "read_job_output" || tool == "list_jobs")).count();
+        assert_eq!(checks, 0, "checking on a job stays out of the feed");
+        assert!(view.feed.iter().any(|f| matches!(f, FeedItem::Event { text, .. } if text.contains("agent stopped job"))), "{:?}", view.feed);
+
+        // and ending the session stops what is still running
+        let started = m.start_job(&id, &planned, &planned.needs, &tmp, &stop);
+        let second = started.output.unwrap()["job_id"].as_str().unwrap().to_string();
+        let job = m.job(&id, &second).unwrap();
+        assert!(job.running());
+        m.end(&id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), job.ended()).await.expect("the job outlived its session");
+        assert_eq!(job.status()["stopped_by"], "session");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local relay in VALET_TEST_RELAY"]
+    async fn running_outside_the_sandbox_asks_unless_switched_off() {
+        let base = std::env::var("VALET_TEST_RELAY").expect("VALET_TEST_RELAY");
+        let top = json!({ "command": ["/usr/bin/top", "-l", "1", "-n", "0"] });
+
+        let level = json!([{ "kind": "Run level", "access": "as you", "scope": "*", "risk": "critical" }]);
+        let (m, agent) = live_session(&base, level, false).await;
+        assert!(m.snapshot()[0].grants.iter().any(|g| g.need.kind == Kind::RunLevel && !g.on), "the relay carries the proposal");
+        for args in [top.clone(), json!({ "command": ["/bin/ls"], "unsandboxed": true })] {
+            let r = agent.result(&agent.act("run_command", args).await).await;
+            assert_eq!(r["status"], "rejected", "switched off, it never asks: {r}");
+            assert!(r["error"].as_str().unwrap().contains("sandbox"), "{r}");
+        }
+        assert!(m.snapshot()[0].prompts.is_empty());
+        let r = agent.result(&agent.act("run_command", json!({ "command": ["/usr/bin/sudo", "-n", "true"] })).await).await;
+        assert_eq!(r["status"], "rejected", "{r}");
+        m.end_all().await;
+
+        let (m, agent) = live_session(&base, json!([]), true).await;
+        let aid = agent.act("run_command", top).await;
+        let p = prompt(&m).await;
+        assert_eq!((p.risk, p.scopes.clone()), (Risk::Critical, vec![Scope::Once, Scope::Check]));
+        assert_eq!(p.needs, vec![crate::needs::run_as_you_need()]);
+        assert!(m.answer(&p.id, false, None).await.is_ok());
+        assert_eq!(agent.result(&aid).await["status"], "denied");
+        m.end_all().await;
+    }
+
     #[tokio::test]
     #[ignore = "needs a local relay in VALET_TEST_RELAY"]
     async fn a_session_runs_end_to_end() {
@@ -1217,7 +1561,7 @@ mod tests {
         let dir = session_tmp("e2e-files").unwrap();
         let file = dir.join("config.json");
         std::fs::write(&file, "{ \"renderer\": \"opengl\" }\n").unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::relay::http().build().unwrap();
         let template = json!([
             { "kind": "Files", "access": "read", "scope": format!("{}/**", dir.display()), "risk": "low" },
             { "kind": "Programs", "access": "run", "scope": "/usr/bin/uname", "risk": "medium" },
@@ -1273,6 +1617,7 @@ mod tests {
         assert!(m.answer(&p.id, true, Some(Scope::Once)).await.is_ok());
         let r = agent.result(&aid).await;
         assert_eq!(r["status"], "denied", "the sandbox should stop ls reading the home folder: {r}");
+        assert!(r["error"].as_str().unwrap().contains("unsandboxed: true"), "{r}");
 
         let aid = agent.act("run_command", json!({ "command": ["/usr/bin/whoami"] })).await;
         let p = prompt(&m).await;
@@ -1362,7 +1707,7 @@ mod tests {
 
         async fn connect(base: &str) -> Self {
             let agent = McpAgent {
-                http: reqwest::Client::new(),
+                http: crate::relay::http().build().unwrap(),
                 url: format!("{}/mcp", base.trim_end_matches('/')),
                 session: Mutex::new(None),
                 next: 1.into(),

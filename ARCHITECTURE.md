@@ -113,11 +113,13 @@ A static Markdown file with skill front matter, served at `GET /agent/skill.md` 
 - **Same path as curl:** tools call the agent endpoints' handlers in-process, so validation, limits, idempotency and errors are the relay's own. Inputs use the `packages/protocol` schemas, with the skill's path rule on top.
 - **Idempotent:** the skill writes its own `client_id` per action; MCP has no such field, so an action's `client_id` is derived from the `Mcp-Session-Id`, the JSON-RPC request id and the call's arguments. A retried POST repeats all three and replays the first action instead of asking the person twice; a new call carries a new request id and becomes a new action.
 - **Statuses are results:** every status, refusal and relay error comes back as a structured result in the `{ code, message, hint }` shape; only the relay's own faults are MCP errors. A call waits up to 25 s, then returns `pending`: an MCP client puts a hard wall-clock limit on a single tool call, and a connector-based client gives nobody a way to raise it, so the wait stays well under the curl path’s 50 s rather than at the ceiling.
+- **Asked, not assumed:** `start_session`'s `name` and `purpose` are the two lines the person reads before letting anyone in, so the tool's description and both argument descriptions tell the agent to ask its user for them and pass the answer as it stands, rather than filling them in itself. It is a rule the agent is held to, not one the relay can check: nothing here can tell an invented name from a given one.
 - **Source recorded:** sessions opened here carry `source: mcp`; join returns it, and the client writes it into the log's `session.start` entry.
 - **Reconnecting:** a client that initialises again keeps the id it presented, so the session it holds stays reachable even if the client never reads the header back. Only a client arriving without an id, or holding one already retired, is given a new one. Minting on every initialize stranded the machine in a session no id could reach.
 - **Caller:** a client whose id does not outlive a turn is found by what it calls itself instead. ChatGPT sends `openai/subject` and `openai/session` on every tool call and both hold steady for a whole conversation, so start_session writes the binding under that pair as well as under the id, and a later call on a brand-new id still reaches the session. The pair is the client's own claim, not anything the relay verifies: both halves are required, it opens one session and nothing wider, and an authenticated caller should replace it before Valet is used outside a trial.
 - **One session per caller:** start_session refuses when a lane already holds a live session. Without a lane that outlives the turn it could not see the open one, so every retry minted another invite and another code.
 - **Closing:** `DELETE /mcp` ends the session it holds. A client that disappears without it leaves the session to its normal expiry.
+- **Cards:** every tool carries `_meta.ui.resourceUri` pointing at one of two MCP App resources, `ui://valet/session` and `ui://valet/action`, so a host that renders MCP Apps draws the hand-off, the live session and each action instead of their JSON. The same text result goes to every other client, which never reads the resource. The card's in-frame client is the published `@modelcontextprotocol/ext-apps` bundle, served from `/mcp-app.js` on Valet's own origin and allowed through the sandbox by the resource's `csp.resourceDomains`; the session card also asks for `clipboardWrite`, for the join link. A card may call `wait_for_session`, `wait_for_action` and `end_session` back, and nothing else: every tool that reaches the Mac is marked `visibility: ['model']`, so the agent remains the only caller of anything that acts there, with the reason it gave on the record. What comes back from the Mac is written into the card as text and never as markup.
 
 ## 4. Session lifecycle
 
@@ -337,6 +339,19 @@ For each action, Rust:
 - Some programs refuse to run under any sandbox (`/usr/bin/log` exits with "Cannot run while sandboxed") or cannot be started inside one (setuid programs such as `/bin/ps`). `list_processes` and `tail_log` cover the common cases.
 - A sandbox denial inside a running command surfaces as an `EPERM` error. The action returns `denied` with `reason: "sandbox"` and the stderr, and the agent can ask for the specific grant through a structured tool.
 
+### 9.2.1 Sandbox (Windows)
+
+Windows has no path-based sandbox, so each `run_command` gets a new AppContainer (`app/src-tauri/src/sandbox/windows.rs`):
+
+- **Identity.** A fresh AppContainer profile and SID per command, never reused, deleted afterwards. It starts with no access to the person's profile and reads system folders through "ALL APPLICATION PACKAGES", as an app from the Store does.
+- **Files.** Each file grant becomes an allow entry for that SID, written just before the command starts and removed when it ends. A folder grant writes one entry on every file and folder inside it, without inheritance pushing anything down, so protected places and `.env` files are left with no entry unless the person approved them. The container's access check does not honour deny entries, so closing a place means never opening it. A folder holding more than 20,000 items is turned back, asking for a narrower grant, and a grant for every file (`*`) is refused.
+- **Programs.** Windows cannot restrict which programs a process may start by path. With only the command's own program granted, the Job's child-process policy blocks starting any other program. Once the session grants a second program, the command can start any program, which is weaker than macOS's per-program `process-exec` list.
+- **Network.** The `internetClient` and `privateNetworkClientServer` capabilities, added only for a grant the person approved. AppContainers cannot reach `localhost`. Isolation is enforced by Windows Firewall, so it needs the firewall service running.
+- **Job Object.** 5 minutes of CPU, no clipboard, other windows or desktop switching, and stopping the session kills every process in the job. There is no file-size limit as on macOS.
+- **Leftovers.** If Valet dies mid-command, the entries it added stay behind but name a SID nothing runs as any more, so they grant nothing.
+- **Programs that start.** Only `.exe` and `.com` start directly. `.bat`, `.cmd` and `.ps1` must go through their interpreter, which is high risk. Arguments are quoted for the C runtime, except that everything after `cmd /c` is passed as written, because cmd reads it itself.
+- **Approvals.** High and critical risk confirm with Windows Hello (`UserConsentVerifier`), parented to Valet's window, and are recorded as `windows_hello`.
+
 ### 9.3 Approvals
 
 - Prompts are shown in the main window's live feed, as in the mockup. DESIGN.md calls for a separate always-on-top native window, so the app also raises a notification and an always-on-top prompt window when the main window is hidden.
@@ -402,9 +417,12 @@ Past sessions are kept in a SQLite database in the app's data folder (`~/Library
 
 ### 12.1 Client releases
 
-- Pushing a tag `app-vX.Y.Z` that matches `version` in `app/src-tauri/tauri.conf.json` runs `.github/workflows/release-app.yml` on a macOS runner.
-- It builds one universal binary (Apple silicon and Intel), signs it with the personal Developer ID Application certificate, notarises it with an App Store Connect API key, and staples the ticket.
-- It creates a **draft** GitHub release with the `.dmg`, the updater archive and `latest.json`, plus `Valet.dmg` under a fixed name for the join page's download link. A person publishes the draft after checking it.
+- Pushing a tag `app-vX.Y.Z` that matches `version` in `app/src-tauri/tauri.conf.json` runs `.github/workflows/release-app.yml`. It checks the tag first, then builds macOS and Windows in parallel.
+- macOS: one universal binary (Apple silicon and Intel), signed with the personal Developer ID Application certificate, notarised with an App Store Connect API key, and stapled.
+- Windows: an x64 NSIS installer with no Authenticode signature yet, so SmartScreen warns on first install. Its update is signed with the updater key like the macOS one.
+- Each platform keeps its finished files in the Actions cache under the tag and commit. Pushing the same tag at the same commit again rebuilds only a platform with nothing cached; moving the tag to another commit rebuilds both.
+- Only when both platforms have built does a last job create the **draft** GitHub release, replacing an earlier draft of the same tag: the `.dmg`, the updater archive, the Windows installer and its signature, and one `latest.json` listing both platforms, plus `Valet.dmg` and `Valet-setup.exe` under fixed names for download links. A person publishes the draft after checking it, which releases both platforms at once.
+- A tag whose commit isn't on `main` is refused. Running the workflow by hand on a branch builds the chosen platform (both by default) the same way and keeps the files as a workflow artifact instead of creating a release.
 - Every release needs notes, written as the annotated tag's message; the workflow stops on a lightweight tag or an empty message and uses the message as the release body. Edits made to the draft on GitHub are what the app shows.
 - On the first open after an update (not a first install), the app fetches the published releases from the GitHub API and shows the notes for every version since the last one it opened as.
 - The app checks `releases/latest/download/latest.json` at launch and every 6 hours, installs a newer version signed with the updater key, and offers a restart. Restarting ends live sessions first.

@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Grant } from '@valet/protocol'
-import { KINDS, SESSION_MINUTES, hhmm, clock, day, describe, minutes } from '../format'
+import { KINDS, PLATFORM, SESSION_MINUTES, hhmm, clock, day, describe, minutes, RUN_AS_YOU_RISK } from '../format'
 import { RiskBars } from './RiskBars'
 import { Fingerprint } from './ApprovalPrompt'
 import { Diff, DiffStat } from './Diff'
 import { ExportButton } from './ExportButton'
 import { MoreMenu } from './MoreMenu'
 import { OutcomeChart, type Slice } from './OutcomeChart'
-import type { FeedItem, Outcome, Settings } from '../api'
+import type { FeedItem, Job, JobOutput, Outcome, Settings } from '../api'
 
 export type PastSession = {
   id: string
@@ -136,7 +136,7 @@ export function Sidebar({
               </button>
             ))
           ) : (
-            <p className="side-empty">Sessions you've had show up here. They're kept on this Mac only.</p>
+            <p className="side-empty">Sessions you've had show up here. They're kept on {PLATFORM.machine} only.</p>
           )}
         </div>
       </div>
@@ -487,6 +487,13 @@ export function PermissionList({ grants, onToggle }: { grants: Grant[]; onToggle
                     onClick={() => onToggle(g.id)}
                   />
                   {g.source === 'approved' && <FromRequest until={g.expiresAt} />}
+                  {g.kind === 'Run level' && (
+                    <p className={g.on ? 'warning-note perm-note' : 'm-meta perm-note'}>
+                      {g.on
+                        ? RUN_AS_YOU_RISK
+                        : "Off: every command stays in the sandbox, and requests to leave it are turned back without asking you."}
+                    </p>
+                  )}
                 </div>
               )
             })}
@@ -572,8 +579,11 @@ export function Live({
   startedAt,
   feed,
   grants,
+  jobs,
   requests,
   onToggle,
+  onStopJob,
+  readJob,
 }: {
   vendor: string
   verified: boolean
@@ -581,7 +591,10 @@ export function Live({
   feed: FeedItem[]
   requests: React.ReactNode[]
   grants: Grant[]
+  jobs: Job[]
   onToggle: (id: string) => void
+  onStopJob: (id: string) => void
+  readJob: ReadJob
 }) {
   const activity = useRef<HTMLElement>(null)
   const pinned = useRef(true)
@@ -614,6 +627,7 @@ export function Live({
           </Feed>
         </section>
         <aside className="page-sec perms-side" aria-label="Permissions">
+          {jobs.length > 0 && <BackgroundJobs jobs={jobs} onStop={onStopJob} read={readJob} />}
           <div className="perms-head">
             <h2 className="m-label">Permissions · {grants.filter((g) => g.on).length}</h2>
             <p className="m-meta">Turn anything off and it stops working at once.</p>
@@ -626,6 +640,120 @@ export function Live({
         </aside>
       </div>
     </div>
+  )
+}
+
+function jobEnd(j: Job) {
+  const at = j.endedAt ? ` ${hhmm(j.endedAt)}` : ''
+  if (j.state === 'stopped') return `Stopped${at}`
+  return j.exitCode === 0 ? `Finished${at}` : `Failed (${j.exitCode ?? '?'})${at}`
+}
+
+type ReadJob = (job: string) => Promise<JobOutput>
+
+function JobOutputView({ job, read }: { job: Job; read: ReadJob }) {
+  const [out, setOut] = useState<JobOutput | null>(null)
+  const box = useRef<HTMLPreElement>(null)
+  const pinned = useRef(true)
+  const live = job.state === 'running'
+  const reader = useRef(read)
+  reader.current = read
+
+  useEffect(() => {
+    let gone = false
+    const pull = () =>
+      reader
+        .current(job.id)
+        .then((o) => !gone && setOut(o))
+        .catch(() => undefined)
+    pull()
+    if (!live) return () => void (gone = true)
+    const t = setInterval(pull, 1000)
+    return () => {
+      gone = true
+      clearInterval(t)
+    }
+  }, [job.id, live])
+
+  useLayoutEffect(() => {
+    const el = box.current
+    if (el && pinned.current) el.scrollTop = el.scrollHeight
+  }, [out?.text])
+
+  return (
+    <pre
+      ref={box}
+      className="job-output"
+      aria-live="off"
+      onScroll={(e) => {
+        const el = e.currentTarget
+        pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+      }}
+    >
+      {out === null ? 'Loading…' : out.text || 'Nothing printed yet.'}
+    </pre>
+  )
+}
+
+function JobRow({ job: j, onStop, read }: { job: Job; onStop: (id: string) => void; read: ReadJob }) {
+  const [open, setOpen] = useState(false)
+  const line = j.tail.trimEnd().split('\n').pop()
+  const live = j.state === 'running'
+  return (
+    <li className={live ? 'running-job' : 'running-job ended'}>
+      <button className="job-main" aria-expanded={open} title={open ? 'Hide output' : 'Show output'} onClick={() => setOpen((v) => !v)}>
+        <code className="feed-literal" title={j.literal}>
+          {j.literal}
+        </code>
+        <span className="running-tail" title={line}>
+          {live ? hhmm(j.startedAt) : jobEnd(j)}
+          {line && ` · ${line.trim()}`}
+        </span>
+      </button>
+      {live && (
+        <button className="mbtn mbtn-danger job-stop" aria-label="Stop job" title="Stop job" onClick={() => onStop(j.id)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="4" y="4" width="8" height="8" rx="1.5" />
+          </svg>
+        </button>
+      )}
+      {open && <JobOutputView job={j} read={read} />}
+    </li>
+  )
+}
+
+function BackgroundJobs({ jobs, onStop, read }: { jobs: Job[]; onStop: (id: string) => void; read: ReadJob }) {
+  const [showPast, setShowPast] = useState(false)
+  const running = jobs.filter((j) => j.state === 'running')
+  const past = jobs.filter((j) => j.state !== 'running').sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
+  return (
+    <section className="running" aria-label="Background jobs">
+      <h2 className="m-label">Background jobs</h2>
+      {running.length > 0 && (
+        <ul>
+          {running.map((j) => (
+            <JobRow key={j.id} job={j} onStop={onStop} read={read} />
+          ))}
+        </ul>
+      )}
+      {past.length > 0 && (
+        <>
+          <button className="jobs-past-toggle" aria-expanded={showPast} onClick={() => setShowPast((v) => !v)}>
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d={showPast ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'} />
+            </svg>
+            Past · {past.length}
+          </button>
+          {showPast && (
+            <ul>
+              {past.map((j) => (
+                <JobRow key={j.id} job={j} onStop={onStop} read={read} />
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </section>
   )
 }
 
@@ -750,7 +878,7 @@ export function SessionRecord({
             setAsking(null)
             onDelete()
           }} onCancel={() => setAsking(null)}>
-          <p>The record of your session with {s.vendor} is removed from this Mac. This can't be undone.</p>
+          <p>The record of your session with {s.vendor} is removed from {PLATFORM.machine}. This can't be undone.</p>
         </Confirm>
       )}
       {asking === 'unkeep' && (
@@ -759,7 +887,7 @@ export function SessionRecord({
             onKeep()
           }} onCancel={() => setAsking(null)}>
           <p>
-            This session is older than {keepDays} days, your retention period, so it will be deleted from this Mac straight away. This
+            This session is older than {keepDays} days, your retention period, so it will be deleted from {PLATFORM.machine} straight away. This
             can't be undone.
           </p>
         </Confirm>
@@ -789,7 +917,7 @@ export function SessionRecord({
               {
                 key: 'delete',
                 label: 'Delete session',
-                hint: 'Remove its record from this Mac now',
+                hint: `Remove its record from ${PLATFORM.machine} now`,
                 icon: <TrashIcon />,
                 danger: true,
                 onPick: () => setAsking('delete'),
@@ -882,7 +1010,7 @@ function ConfirmKeep({
       onCancel={onCancel}
     >
       <p>
-        {gone ? `${count} older than ${days} days will be deleted from this Mac straight away. This can't be undone.` : 'Every older session is kept, so nothing will be deleted.'}
+        {gone ? `${count} older than ${days} days will be deleted from ${PLATFORM.machine} straight away. This can't be undone.` : 'Every older session is kept, so nothing will be deleted.'}
       </p>
       <details>
         <summary>Show {old.length === 1 ? 'the session' : `the ${old.length} sessions`}</summary>
@@ -962,13 +1090,13 @@ export function SettingsPage({
           }}
           onCancel={() => setClearing(false)}
         >
-          <p>Every past session's record is removed from this Mac, including sessions you chose to keep. This can't be undone.</p>
+          <p>Every past session's record is removed from {PLATFORM.machine}, including sessions you chose to keep. This can't be undone.</p>
         </Confirm>
       )}
       <header className="page-head">
         <div>
           <h1 className="m-title">Settings</h1>
-          <p className="m-meta">Saved on this Mac only.</p>
+          <p className="m-meta">Saved on {PLATFORM.machine} only.</p>
         </div>
       </header>
       <section className="page-sec">
@@ -1034,7 +1162,7 @@ export function SettingsPage({
       <section className="page-sec">
         <h2 className="m-label">Past sessions</h2>
         <p className="m-body">
-          Records of past sessions stay on this Mac and never include command output or file contents. Choose how long to keep
+          Records of past sessions stay on {PLATFORM.machine} and never include command output or file contents. Choose how long to keep
           them; older ones are deleted straight away. Sessions you mark as kept are never deleted automatically.
         </p>
         <div className="seg" role="radiogroup" aria-label="Keep past sessions">
@@ -1070,7 +1198,7 @@ export function SettingsPage({
 }
 
 const LEGAL: Array<{ page: 'privacy' | 'terms'; title: string; blurb: string }> = [
-  { page: 'privacy', title: 'Privacy policy', blurb: "What Valet collects, where it goes, how long it's kept, and what stays on this Mac." },
+  { page: 'privacy', title: 'Privacy policy', blurb: `What Valet collects, where it goes, how long it's kept, and what stays on ${PLATFORM.machine}.` },
   { page: 'terms', title: 'Terms of use', blurb: 'The rules for using the Valet app, relay and website.' },
 ]
 

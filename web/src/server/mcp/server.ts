@@ -4,6 +4,7 @@ import { ApiError, readBody } from '../http'
 import { getRedis } from '../redis'
 import { isClosed } from './binding'
 import { callerOf } from './caller'
+import { handleOf } from './handle'
 import { isMcpSessionId, newMcpSessionId } from './session-id'
 import { MCP_WAIT_S, buildServer, closeConnection } from './tools'
 import type { Context } from './tools'
@@ -104,7 +105,7 @@ export async function handleMcp(request: Request, { waitSeconds = MCP_WAIT_S }: 
 
   if (request.method === 'GET') return openChannel(mcpId)
 
-  const ctx: Context = { mcpId, request, waitSeconds, caller: callerOf(body) }
+  const ctx: Context = { mcpId, request, waitSeconds, caller: callerOf(body), handle: handleOf(body) }
   if (request.method === 'DELETE') {
     await closeConnection(ctx)
     return reply(200)

@@ -1,6 +1,7 @@
 mod approve;
 mod audit;
 mod export;
+mod jobs;
 mod needs;
 mod policy;
 mod relay;
@@ -16,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use tauri::menu::{Menu, MenuItem};
 use tauri::{AppHandle, Emitter, Manager as _, RunEvent, State, Url};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -159,6 +161,16 @@ async fn end(m: State<'_, Manager>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn job_output(m: State<'_, Manager>, id: String, job: String) -> Result<serde_json::Value, String> {
+    m.job_output(&id, &job)
+}
+
+#[tauri::command]
+async fn stop_job(m: State<'_, Manager>, id: String, job: String) -> Result<(), String> {
+    m.inner().clone().stop_job(&id, &job).await
+}
+
+#[tauri::command]
 async fn restart(app: AppHandle, m: State<'_, Manager>) -> Result<(), String> {
     m.inner().clone().end_all().await;
     app.restart()
@@ -289,6 +301,8 @@ async fn keep_updated(app: AppHandle) {
     }
 }
 
+// macOS apps keep "Check for Updates…" in the app menu; Windows has no app menu, and the update check runs in the background
+#[cfg(target_os = "macos")]
 fn add_update_item(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::default(app)?;
     if let Some(valet) = menu.items()?.first().and_then(|m| m.as_submenu()) {
@@ -312,7 +326,17 @@ pub fn run() {
         Ok(url) if cfg!(debug_assertions) => url,
         _ => DEFAULT_RELAY.into(),
     };
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows starts a second copy of the app to open a valet:// link; this hands the link to the copy already running
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }));
+    builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
@@ -337,12 +361,20 @@ pub fn run() {
             app.manage(Manager::new(Relay::new(&base), emit, store, signer));
             app.manage(Prefs::load(dir.clone()));
             tauri::async_runtime::spawn(keep_pruned(app.handle().clone()));
+            // The installer registers valet:// on Windows; a development build registers itself
+            #[cfg(all(windows, debug_assertions))]
+            let _ = app.deep_link().register_all();
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| open_links(&handle, &event.urls()));
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 open_links(app.handle(), &urls);
             }
+            #[cfg(target_os = "macos")]
             add_update_item(app.handle())?;
+            #[cfg(windows)]
+            if let Some(hwnd) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+                approve::set_window(hwnd.0 as isize);
+            }
             if !cfg!(debug_assertions) {
                 tauri::async_runtime::spawn(keep_updated(app.handle().clone()));
                 if let Some(dir) = &dir {
@@ -352,7 +384,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![snapshot, join, decline, start, answer, output_page, set_grant, extend, end, restart, check_update, export_json, print_report, take_join_link, paste, open_legal, whats_new, forget, forget_all, keep, settings, set_settings])
+        .invoke_handler(tauri::generate_handler![snapshot, join, decline, start, answer, output_page, set_grant, extend, end, stop_job, job_output, restart, check_update, export_json, print_report, take_join_link, paste, open_legal, whats_new, forget, forget_all, keep, settings, set_settings])
         .build(tauri::generate_context!())
         .expect("error while building Valet")
         .run(|app, event| {
