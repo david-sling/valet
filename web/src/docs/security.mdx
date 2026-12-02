@@ -22,7 +22,7 @@ description: How Valet limits what an agent can do on someone's computer, what l
 - The process environment is cleared, except variables the person allowed and a minimal `PATH`.
 - Each command is held to a time and CPU limit, and is stopped when the session ends. On macOS it runs in its own process group, which also limits memory and process count. On Windows it runs in a Job Object, which also keeps it away from the clipboard and other windows.
 - Protected locations (SSH keys, credentials, keychains and Windows credentials, browser data, password managers, mail, Messages, `.env` files) can be reached only through a prompt the person answered for that place itself: no broad permission opens one, however it was granted. On macOS they are denied in the sandbox profile after every other permission; on Windows they never get an access entry.
-- On macOS, programs that need raised privileges, such as `top`, can't start inside the sandbox. They can run only outside it, as below. Admin rights, such as `sudo` or `runas`, are never available.
+- On macOS, programs that need raised privileges, such as `top`, can't start inside the sandbox. They can run only outside it, as below. `sudo`, `su` and `runas` never run; a command that needs administrator rights asks for them itself, and the person confirms it with Touch ID or Windows Hello and then at the system's own administrator prompt.
 
 ## Running outside the sandbox
 

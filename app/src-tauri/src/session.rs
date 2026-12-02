@@ -1259,16 +1259,8 @@ impl Manager {
         if let Request::RunCommand { command, .. } = &p.request {
             let grants = self.lock().sessions.get(id).map(|s| s.view.grants.clone()).unwrap_or_default();
             let program = p.program.clone()?;
-            #[cfg(windows)]
             let ran = if p.elevated {
                 sandbox::run_elevated(&program, command, p.cwd.as_deref(), &grants, tmp, stop).await
-            } else {
-                sandbox::run(&program, command, p.cwd.as_deref(), &grants, approved, tmp, !p.unsandboxed, stop).await
-            };
-            // plan turns elevation back everywhere else; this only keeps it from ever running unelevated by mistake
-            #[cfg(not(windows))]
-            let ran = if p.elevated {
-                Ran::Failed("Running a command as administrator is available only on Windows.".into())
             } else {
                 sandbox::run(&program, command, p.cwd.as_deref(), &grants, approved, tmp, !p.unsandboxed, stop).await
             };

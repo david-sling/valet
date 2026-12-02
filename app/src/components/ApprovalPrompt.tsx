@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { SCOPE_LABEL } from '@valet/protocol/policy'
 import type { Scope } from '@valet/protocol'
-import { PLATFORM, VERB, describe } from '../format'
+import { PLATFORM, VERB, WINDOWS, describe } from '../format'
 import { RiskBars } from './RiskBars'
 import { Diff, DiffStat } from './Diff'
 import { SplitButton } from './SplitButton'
@@ -102,9 +102,9 @@ export function ApprovalPrompt({
         </div>
         {admin && prompt.output === null && (
           <p className="warning-note">
-            This runs as administrator, outside Valet's sandbox. It can change anything on this PC, including Windows
-            settings, other accounts and installed software. After {PLATFORM.verify}, Windows asks you once more. Allow
-            it only if you're sure of the command.
+            This runs as administrator, outside Valet's sandbox. It can change anything on {PLATFORM.machine}, including{' '}
+            {PLATFORM.os} settings, other accounts and installed software. After {PLATFORM.verify}, {PLATFORM.os} asks
+            you once more{WINDOWS ? '' : ', for an administrator password'}. Allow it only if you're sure of the command.
           </p>
         )}
         {outside && prompt.output === null && (
