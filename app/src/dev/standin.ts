@@ -127,6 +127,7 @@ function join(code: string): Session {
     grants: [],
     feed: [],
     prompts: [],
+    running: [],
     jobs: [],
   }
   sessions = [s, ...sessions]
@@ -188,8 +189,9 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
         ],
         feed: [
           event(`Session started with ${grants.filter((g) => g.on).length} permissions`),
-          { type: 'action', id: ++n, at: Date.now(), tool: 'tail_log', literal: '~/Library/Logs/AcmeApp/main.log', outcome: 'Allowed', output: '[14:01:52] GL context lost (0x0507)\n[14:01:52] renderer: fatal, exiting' },
+          { type: 'action', id: ++n, at: Date.now(), tool: 'tail_log', literal: '~/Library/Logs/AcmeApp/main.log', outcome: 'Allowed', tookMs: 38, output: '[14:01:52] GL context lost (0x0507)\n[14:01:52] renderer: fatal, exiting' },
         ],
+        running: [{ id: ++n, tool: 'run_command', literal: '/usr/bin/xcrun simctl list devices', startedAt: Date.now() - 4_000 }],
       }))
       PROMPTS.forEach((p, i) =>
         setTimeout(() => patch(id, (s) => ({ ...s, prompts: [...s.prompts, { ...p, id: `p${++n}`, askedAt: Date.now(), busy: false }] })), 800 * (i + 1)),

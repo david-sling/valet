@@ -19,11 +19,17 @@ pub use macos::{run, spawn_job, Group};
 mod windows;
 #[cfg(windows)]
 pub use self::windows::run;
-// A command the person approved to run as administrator goes through UAC instead of a container
+// A command the person approved to run as administrator goes through the system's own prompt instead of the sandbox
+mod helper;
+pub use helper::HELPER_FLAG;
 #[cfg(windows)]
 mod elevated;
 #[cfg(windows)]
-pub use elevated::{helper_main, run_elevated, HELPER_FLAG};
+pub use elevated::{helper_main, run_elevated};
+#[cfg(unix)]
+mod elevated_macos;
+#[cfg(unix)]
+pub use elevated_macos::{helper_main, run_elevated};
 
 pub struct Job {
     pub child: tokio::process::Child,
@@ -61,8 +67,7 @@ pub enum Ran {
     Done(Value),
     Blocked(Value),
     Failed(String),
-    // The person turned the command down at the system's own prompt (UAC), after approving it in Valet
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // The person turned the command down at the system's own administrator prompt, after approving it in Valet
     Declined(String),
     Stopped,
 }

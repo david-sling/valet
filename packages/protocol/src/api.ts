@@ -59,7 +59,7 @@ export const ActionRequest = z.discriminatedUnion('tool', [
       cwd: path.optional(),
       network: z.boolean().optional(),
       unsandboxed: z.boolean().optional(),
-      // Windows only: run as administrator through UAC; the person confirms it every time
+      // run as administrator through the system's own prompt; the person confirms it every time
       elevated: z.boolean().optional(),
     }),
   }),

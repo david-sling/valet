@@ -5,8 +5,10 @@ export const RISK_WORD: Record<Risk, string> = { low: 'Low', medium: 'Medium', h
 export const SESSION_MINUTES = 60
 
 // What the app calls the person's computer and the check it runs before allowing anything risky
-const WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
-export const PLATFORM = WINDOWS ? { verify: 'Windows Hello', machine: 'this PC' } : { verify: 'Touch ID', machine: 'this Mac' }
+export const WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+export const PLATFORM = WINDOWS
+  ? { verify: 'Windows Hello', machine: 'this PC', os: 'Windows' }
+  : { verify: 'Touch ID', machine: 'this Mac', os: 'macOS' }
 
 export const VERB: Record<string, string> = {
   run_command: 'run a command',
@@ -35,6 +37,13 @@ export function day(t: number) {
 }
 export const RUN_AS_YOU_RISK =
   `Commands run as you, outside the sandbox: each can read and change any of your files, use the internet and install software, whatever else is switched off. You confirm each one with ${PLATFORM.verify}.`
+
+export function took(ms: number, whole = false) {
+  if (ms < 1000 && !whole) return `${ms} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 && !whole ? 1 : 0)} s`
+  const s = Math.floor(ms / 1000)
+  return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`
+}
 
 export const minutes = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`
 

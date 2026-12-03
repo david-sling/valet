@@ -19,16 +19,15 @@
 // service, a scheduled task or a WMI process. The job contains what the command starts directly, not everything an
 // administrator can cause. That is why this is critical risk and confirmed every time.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio_util::sync::CancellationToken;
 use windows::core::{w, PCWSTR, PWSTR};
@@ -44,42 +43,14 @@ use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_N
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::windows::{kill, start_outside, wide, Owned, Started};
-use super::{environment, Ran, OUTPUT_CAP, WALL_LIMIT};
+use super::helper::{finish, forward as send, read_frames, read_request, request_bytes, Request, HELPER_FLAG, STDERR, STDOUT};
+use super::{environment, Ran, WALL_LIMIT};
 use crate::types::{now_ms, Grant};
 
-pub const HELPER_FLAG: &str = "--run-elevated";
-
-const STDOUT: u8 = 1;
-const STDERR: u8 = 2;
-const DONE: u8 = 3;
-// The request is a program, its arguments, a folder and the environment; nothing near this
-const REQUEST_LIMIT: u32 = 4 * 1024 * 1024;
 // The person has already answered UAC by the time the helper starts, so it connects at once or not at all
 const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Serialize, Deserialize)]
-struct Request {
-    program: PathBuf,
-    argv: Vec<String>,
-    cwd: PathBuf,
-    env: Vec<(String, String)>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Finished {
-    exit_code: Option<u32>,
-    error: Option<String>,
-}
-
-fn frame(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(5 + bytes.len());
-    f.push(tag);
-    f.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    f.extend_from_slice(bytes);
-    f
-}
 
 fn handle(raw: RawHandle) -> HANDLE {
     HANDLE(raw as _)
@@ -135,46 +106,6 @@ fn client_is(pipe: &NamedPipeServer, pid: u32) -> bool {
     unsafe { GetNamedPipeClientProcessId(handle(pipe.as_raw_handle()), &mut client) }.is_ok() && client == pid && pid != 0
 }
 
-struct Output {
-    kept: Vec<u8>,
-    truncated: bool,
-}
-
-impl Output {
-    fn new() -> Self {
-        Output { kept: Vec::new(), truncated: false }
-    }
-    fn push(&mut self, bytes: &[u8]) {
-        let room = OUTPUT_CAP.saturating_sub(self.kept.len());
-        self.kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
-        self.truncated |= bytes.len() > room;
-    }
-}
-
-async fn read_frames(out: &mut NamedPipeServer) -> Result<(Output, Output, Finished), String> {
-    let lost = "Valet lost touch with its administrator helper before the command finished.";
-    let (mut stdout, mut stderr) = (Output::new(), Output::new());
-    loop {
-        let mut head = [0u8; 5];
-        out.read_exact(&mut head).await.map_err(|_| lost.to_string())?;
-        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-        if len > REQUEST_LIMIT {
-            return Err(lost.into());
-        }
-        let mut body = vec![0u8; len as usize];
-        out.read_exact(&mut body).await.map_err(|_| lost.to_string())?;
-        match head[0] {
-            STDOUT => stdout.push(&body),
-            STDERR => stderr.push(&body),
-            DONE => {
-                let done: Finished = serde_json::from_slice(&body).map_err(|_| lost.to_string())?;
-                return Ok((stdout, stderr, done));
-            }
-            _ => return Err(lost.into()),
-        }
-    }
-}
-
 pub async fn run_elevated(program: &Path, argv: &[String], cwd: Option<&Path>, grants: &[Grant], tmp: &Path, stop: &CancellationToken) -> Ran {
     if argv.iter().any(|a| a.contains('\0')) {
         return Ran::Failed("An argument contains a NUL character, which Windows can't pass to a program.".into());
@@ -219,9 +150,7 @@ pub async fn run_elevated(program: &Path, argv: &[String], cwd: Option<&Path>, g
         Ok(b) => b,
         Err(e) => return Ran::Failed(e.to_string()),
     };
-    let mut head = (body.len() as u32).to_le_bytes().to_vec();
-    head.extend_from_slice(&body);
-    if ctl.write_all(&head).await.is_err() {
+    if ctl.write_all(&request_bytes(&body)).await.is_err() {
         return Ran::Failed("Valet lost touch with its administrator helper before the command started.".into());
     }
 
@@ -245,7 +174,7 @@ pub async fn run_elevated(program: &Path, argv: &[String], cwd: Option<&Path>, g
     let truncated = stdout.truncated || stderr.truncated;
     let stdout = String::from_utf8_lossy(&stdout.kept).into_owned();
     let stderr = String::from_utf8_lossy(&stderr.kept).into_owned();
-    Ran::Done(json!({ "exit_code": code as i32, "stdout": stdout, "stderr": stderr, "truncated": truncated }))
+    Ran::Done(json!({ "exit_code": code, "stdout": stdout, "stderr": stderr, "truncated": truncated }))
 }
 
 // ---- The helper's side, in the elevated copy ----
@@ -273,41 +202,15 @@ fn elevated() -> bool {
 }
 
 fn forward(from: Owned, tag: u8, to: Arc<Mutex<std::fs::File>>) -> std::thread::JoinHandle<()> {
-    let raw = from.take().0 as usize;
-    std::thread::spawn(move || {
-        let mut f = unsafe { <std::fs::File as std::os::windows::io::FromRawHandle>::from_raw_handle(raw as RawHandle) };
-        let mut chunk = [0u8; 16 * 1024];
-        let mut sent = 0usize;
-        while let Ok(n) = f.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            // Past what Valet keeps, one byte more says it was cut; the rest is read and dropped so the command never stalls
-            let room = (OUTPUT_CAP + 1).saturating_sub(sent);
-            if room > 0 {
-                let part = &chunk[..n.min(room)];
-                sent += part.len();
-                let mut w = to.lock().unwrap_or_else(|e| e.into_inner());
-                if w.write_all(&frame(tag, part)).is_err() {
-                    break;
-                }
-            }
-        }
-    })
+    let f = unsafe { <std::fs::File as std::os::windows::io::FromRawHandle>::from_raw_handle(from.take().0 as RawHandle) };
+    send(f, tag, to)
 }
 
-fn serve(ctl: &mut std::fs::File, out: &Arc<Mutex<std::fs::File>>) -> Result<Option<u32>, String> {
+fn serve(ctl: &mut std::fs::File, out: &Arc<Mutex<std::fs::File>>) -> Result<Option<i32>, String> {
     if !elevated() {
         return Err("Windows didn't give the command administrator rights, so it didn't run. User Account Control may be switched off on this PC.".into());
     }
-    let mut len = [0u8; 4];
-    ctl.read_exact(&mut len).map_err(|e| e.to_string())?;
-    let len = u32::from_le_bytes(len);
-    if len > REQUEST_LIMIT {
-        return Err("The request was too large.".into());
-    }
-    let mut body = vec![0u8; len as usize];
-    ctl.read_exact(&mut body).map_err(|e| e.to_string())?;
+    let body = read_request(ctl)?;
     let req: Request = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
 
     let Started { process, job, stdout, stderr, pty } = start_outside(&req.program, &req.argv, &req.cwd, &req.env)?;
@@ -330,7 +233,7 @@ fn serve(ctl: &mut std::fs::File, out: &Arc<Mutex<std::fs::File>>) -> Result<Opt
         let _ = r.join();
     }
     drop(pty);
-    Ok(finished.then_some(code))
+    Ok(finished.then_some(code as i32))
 }
 
 // The entry point of the elevated copy: `valet.exe --run-elevated <pipe> <valet's process id>`
@@ -346,37 +249,13 @@ pub fn helper_main(args: &[String]) -> i32 {
         return 1;
     }
     let out = Arc::new(Mutex::new(out));
-    let result = serve(&mut ctl, &out);
-    let done = match result {
-        Ok(exit_code) => Finished { exit_code, error: None },
-        Err(e) => Finished { exit_code: None, error: Some(e) },
-    };
-    let body = serde_json::to_vec(&done).unwrap_or_default();
-    let mut w = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = w.write_all(&frame(DONE, &body));
-    let _ = w.flush();
+    finish(&out, serve(&mut ctl, &out));
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn frames_carry_their_tag_and_length() {
-        let f = frame(STDERR, b"hi");
-        assert_eq!(f, vec![STDERR, 2, 0, 0, 0, b'h', b'i']);
-    }
-
-    #[test]
-    fn output_past_the_cap_is_marked_truncated() {
-        let mut o = Output::new();
-        o.push(&vec![b'a'; OUTPUT_CAP]);
-        assert!(!o.truncated);
-        o.push(b"b");
-        assert!(o.truncated);
-        assert_eq!(o.kept.len(), OUTPUT_CAP);
-    }
 
     #[test]
     fn the_helper_runs_only_when_started_as_the_helper() {

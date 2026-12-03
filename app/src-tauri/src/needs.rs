@@ -513,8 +513,9 @@ pub fn as_administrator_need() -> Need {
 // Programs that would run a further command as someone else; an elevated command never starts through one
 #[cfg(windows)]
 const OTHER_ACCOUNTS: &[&str] = &["sudo", "runas", "psexec"];
+#[cfg(unix)]
+const OTHER_ACCOUNTS: &[&str] = &["sudo", "su", "doas", "login"];
 
-#[cfg(windows)]
 fn check_elevation(prog: &Path) -> Result<(), String> {
     if OTHER_ACCOUNTS.contains(&program_base(prog).as_str()) {
         return Err(format!(
@@ -523,11 +524,6 @@ fn check_elevation(prog: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn check_elevation(_: &Path) -> Result<(), String> {
-    Err("Running a command as administrator is available only on Windows. On macOS, admin tools run only inside the sandbox; ask your user to run it themselves.".into())
 }
 
 fn program_needs(program: &Path, argv: &[String]) -> Vec<Need> {
@@ -634,7 +630,7 @@ pub fn plan(request: Request) -> Result<Plan, String> {
                 let next = if cfg!(windows) {
                     "If it needs administrator rights, send it again with elevated: true; the person confirms that with Windows Hello and then the Windows administrator prompt."
                 } else {
-                    "Ask your user to run it themselves."
+                    "If it needs administrator rights, send it again with elevated: true; the person confirms that with Touch ID and then the macOS administrator prompt."
                 };
                 return Err(format!(
                     "{} manages admin settings, and Valet runs it only inside the sandbox, never outside it as the person. {next}",
@@ -804,11 +800,25 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn macos_never_runs_a_command_as_administrator() {
-        for prog in ["/bin/ls", "/bin/launchctl"] {
-            let e = plan(Request::RunCommand { command: vec![prog.into()], cwd: None, network: false, unsandboxed: false, elevated: true }).unwrap_err();
-            assert!(e.contains("only on Windows"), "{e}");
+    fn an_elevated_command_on_macos_asks_only_for_administrator_rights() {
+        for command in [vec!["/bin/launchctl", "print", "system"], vec!["/usr/bin/top", "-l", "1"], vec!["/bin/ls", "/var/db"]] {
+            let command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
+            let p = plan(Request::RunCommand { command: command.clone(), cwd: Some("/usr/share".into()), network: true, unsandboxed: false, elevated: true }).unwrap();
+            assert!(p.elevated && p.unsandboxed, "{command:?}");
+            assert_eq!(p.needs, vec![as_administrator_need()], "{command:?}");
+            assert_eq!(crate::policy::scopes_for(p.risk, &p.needs), vec![crate::policy::Scope::Once, crate::policy::Scope::Check]);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_elevated_command_on_macos_never_starts_through_another_account() {
+        for prog in ["/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login"] {
+            let e = plan(Request::RunCommand { command: vec![prog.into(), "ls".into()], cwd: None, network: false, unsandboxed: false, elevated: true }).unwrap_err();
+            assert!(e.contains("another account"), "{e}");
+        }
+        let e = plan(Request::RunCommand { command: vec!["/bin/launchctl".into()], cwd: None, network: false, unsandboxed: true, elevated: false }).unwrap_err();
+        assert!(e.contains("elevated: true") && e.contains("Touch ID"), "{e}");
     }
 
     #[test]

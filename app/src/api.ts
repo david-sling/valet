@@ -19,7 +19,10 @@ export type FeedItem =
       output?: string
       diff?: string[]
       note?: string
+      tookMs?: number
     }
+
+export type Running = { id: number; tool: string; literal: string; startedAt: number }
 
 export type Prompt = {
   id: string
@@ -67,6 +70,7 @@ export type Session = {
   grants: Grant[]
   feed: FeedItem[]
   prompts: Prompt[]
+  running: Running[]
   jobs: Job[]
 }
 
