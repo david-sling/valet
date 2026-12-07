@@ -19,6 +19,7 @@ import { Route as ApiSplatRouteImport } from './routes/api/$'
 import { Route as DocsIndexRouteImport } from './routes/docs/index'
 import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as JCodeRouteImport } from './routes/j/$code'
+import { Route as LabQrRouteImport } from './routes/lab/qr'
 import { Route as ApiCronSweepRouteImport } from './routes/api/cron/sweep'
 import { Route as ApiV1HealthRouteImport } from './routes/api/v1/health'
 import { Route as ApiV1JoinRouteImport } from './routes/api/v1/join'
@@ -84,6 +85,11 @@ const DocsSplatRoute = DocsSplatRouteImport.update({
 const JCodeRoute = JCodeRouteImport.update({
   id: '/j/$code',
   path: '/j/$code',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LabQrRoute = LabQrRouteImport.update({
+  id: '/lab/qr',
+  path: '/lab/qr',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiCronSweepRoute = ApiCronSweepRouteImport.update({
@@ -179,6 +185,7 @@ export interface FileRoutesByFullPath {
   '/api/$': typeof ApiSplatRoute
   '/docs/$': typeof DocsSplatRoute
   '/j/$code': typeof JCodeRoute
+  '/lab/qr': typeof LabQrRoute
   '/docs/': typeof DocsIndexRoute
   '/api/cron/sweep': typeof ApiCronSweepRoute
   '/api/v1/health': typeof ApiV1HealthRoute
@@ -207,6 +214,7 @@ export interface FileRoutesByTo {
   '/api/$': typeof ApiSplatRoute
   '/docs/$': typeof DocsSplatRoute
   '/j/$code': typeof JCodeRoute
+  '/lab/qr': typeof LabQrRoute
   '/docs': typeof DocsIndexRoute
   '/api/cron/sweep': typeof ApiCronSweepRoute
   '/api/v1/health': typeof ApiV1HealthRoute
@@ -236,6 +244,7 @@ export interface FileRoutesById {
   '/api/$': typeof ApiSplatRoute
   '/docs/$': typeof DocsSplatRoute
   '/j/$code': typeof JCodeRoute
+  '/lab/qr': typeof LabQrRoute
   '/docs/': typeof DocsIndexRoute
   '/api/cron/sweep': typeof ApiCronSweepRoute
   '/api/v1/health': typeof ApiV1HealthRoute
@@ -266,6 +275,7 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/docs/$'
     | '/j/$code'
+    | '/lab/qr'
     | '/docs/'
     | '/api/cron/sweep'
     | '/api/v1/health'
@@ -294,6 +304,7 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/docs/$'
     | '/j/$code'
+    | '/lab/qr'
     | '/docs'
     | '/api/cron/sweep'
     | '/api/v1/health'
@@ -322,6 +333,7 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/docs/$'
     | '/j/$code'
+    | '/lab/qr'
     | '/docs/'
     | '/api/cron/sweep'
     | '/api/v1/health'
@@ -351,6 +363,7 @@ export interface RootRouteChildren {
   ApiSplatRoute: typeof ApiSplatRoute
   DocsSplatRoute: typeof DocsSplatRoute
   JCodeRoute: typeof JCodeRoute
+  LabQrRoute: typeof LabQrRoute
   DocsIndexRoute: typeof DocsIndexRoute
   ApiCronSweepRoute: typeof ApiCronSweepRoute
   ApiV1HealthRoute: typeof ApiV1HealthRoute
@@ -428,6 +441,13 @@ declare module '@tanstack/react-router' {
       path: '/j/$code'
       fullPath: '/j/$code'
       preLoaderRoute: typeof JCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/lab/qr': {
+      id: '/lab/qr'
+      path: '/lab/qr'
+      fullPath: '/lab/qr'
+      preLoaderRoute: typeof LabQrRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/cron/sweep': {
@@ -623,6 +643,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSplatRoute: ApiSplatRoute,
   DocsSplatRoute: DocsSplatRoute,
   JCodeRoute: JCodeRoute,
+  LabQrRoute: LabQrRoute,
   DocsIndexRoute: DocsIndexRoute,
   ApiCronSweepRoute: ApiCronSweepRoute,
   ApiV1HealthRoute: ApiV1HealthRoute,
