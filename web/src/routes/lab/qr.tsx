@@ -43,7 +43,10 @@ function useWakeLock() {
     const take = () => {
       if (document.visibilityState !== 'visible') return
       navigator.wakeLock.request('screen').then(
-        (l) => (gone ? l.release() : (lock = l)),
+        (l) => {
+          if (gone) l.release()
+          else lock = l
+        },
         () => undefined,
       )
     }
@@ -61,6 +64,10 @@ const SIZES = [100, 200, 300, 400, 600, 800, 1000, 1200, 1400]
 const RATES = [2, 4, 6, 8, 10, 12, 15, 20]
 const SCAN_WIDTHS = [640, 960, 1280, 1920]
 const HISTORY_SECONDS = 40
+const ZOOM_WIDTH = 1280
+const ZOOM_MARGIN = 0.4
+const ZOOM_PATIENCE = 4
+const NATIVE_WIDTH = 1920
 
 type Sent = { size: number; fps: number; ecc: string; version: number; modules: number; cssPx: number; devPx: number; seq: number }
 type Camera = { label: string; width?: number; height?: number; fps?: number }
@@ -100,12 +107,16 @@ function cameraText(c: Camera | null) {
   return `"${c.label || 'camera'}"${size}${fps}`
 }
 
+function isPhone() {
+  return typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) < 600
+}
+
 function screenText() {
   return `${window.innerWidth}×${window.innerHeight} @${r2(window.devicePixelRatio || 1)}x`
 }
 
 function TwoWay() {
-  const [size, setSize] = useState(1000)
+  const [size, setSize] = useState(() => (isPhone() ? 300 : 1000))
   const [fps, setFps] = useState(6)
   const [ecc, setEcc] = useState<'L' | 'M'>('L')
   const [scanWidth, setScanWidth] = useState(960)
@@ -127,7 +138,7 @@ function TwoWay() {
   useWakeLock()
 
   useEffect(() => {
-    prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? wasmUrl : prefix + path) } })
+    prepareZXingModule({ overrides: { locateFile: (path: string, prefix: string) => (path.endsWith('.wasm') ? wasmUrl : prefix + path) } })
   }, [])
 
   useEffect(() => {
@@ -266,16 +277,24 @@ function TwoWay() {
       if ('requestVideoFrameCallback' in el) el.requestVideoFrameCallback(() => fn())
       else setTimeout(fn, 16)
     }
+    let roi: { x: number; y: number; w: number; h: number } | null = null
+    let misses = 0
+    let searches = 0
     const scan = async () => {
       if (stopped) return
       if (el.readyState >= 2 && el.videoWidth) {
-        const w = Math.min(scanWidth, el.videoWidth)
-        const h = Math.round((el.videoHeight * w) / el.videoWidth)
+        const vw = el.videoWidth
+        const vh = el.videoHeight
+        const src = roi ?? { x: 0, y: 0, w: vw, h: vh }
+        const sharp = !roi && searches++ % 2 === 1
+        const scale = Math.min(1, (roi ? ZOOM_WIDTH : sharp ? NATIVE_WIDTH : scanWidth) / src.w)
+        const w = Math.round(src.w * scale)
+        const h = Math.round(src.h * scale)
         if (work.width !== w || work.height !== h) {
           work.width = w
           work.height = h
         }
-        ctx.drawImage(el, 0, 0, w, h)
+        ctx.drawImage(el, src.x, src.y, src.w, src.h, 0, 0, w, h)
         const t0 = performance.now()
         try {
           const found = await readBarcodes(ctx.getImageData(0, 0, w, h), {
@@ -287,16 +306,32 @@ function TwoWay() {
           })
           const now = performance.now()
           const r = receiver.current
-          r.scanned(now - t0, now)
+          r.scanned(now - t0, now, roi !== null)
+          let hitSeen = false
           for (const hit of found) {
             const f = decodeFrame(hit.text)
             if (!f) continue
-            const p = hit.position
-            const side = Math.hypot(p.topRight.x - p.topLeft.x, p.topRight.y - p.topLeft.y)
+            hitSeen = true
+            const corners = [hit.position.topLeft, hit.position.topRight, hit.position.bottomRight, hit.position.bottomLeft].map((c) => ({
+              x: src.x + c.x / scale,
+              y: src.y + c.y / scale,
+            }))
+            const side = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y)
             const modules = hit.version ? 17 + 4 * Number(hit.version) : 0
-            r.got(f, { version: hit.version, ecc: hit.ecLevel, modulePx: modules ? (side * (el.videoWidth / w)) / modules : undefined }, now)
+            r.got(f, { version: hit.version, ecc: hit.ecLevel, modulePx: modules ? side / modules : undefined }, now)
             if (f.intact && f.block) readBlock(f.kind, f.block, peer.current)
+            const xs = corners.map((c) => c.x)
+            const ys = corners.map((c) => c.y)
+            const bw = Math.max(...xs) - Math.min(...xs)
+            const bh = Math.max(...ys) - Math.min(...ys)
+            const x = Math.max(0, Math.min(...xs) - bw * ZOOM_MARGIN)
+            const y = Math.max(0, Math.min(...ys) - bh * ZOOM_MARGIN)
+            const zw = Math.min(vw - x, bw * (1 + 2 * ZOOM_MARGIN))
+            const zh = Math.min(vh - y, bh * (1 + 2 * ZOOM_MARGIN))
+            roi = zw * zh < vw * vh * 0.6 ? { x, y, w: zw, h: zh } : null
           }
+          if (hitSeen) misses = 0
+          else if (roi && ++misses >= ZOOM_PATIENCE) roi = null
         } catch {}
       }
       next(scan)
@@ -500,7 +535,7 @@ function buildReport({ r, p, now, notes, sent, camera, scanWidth, startedAt }: R
   if (!r.segments.length) lines.push('  No codes read yet.')
   for (const seg of r.segments) lines.push(...segmentLines(r.summary(seg, now)))
   lines.push(
-    `  Scanning: ${scans.perSec}/s · ${scans.p50.toFixed(0)} ms median · ${scans.p95.toFixed(0)} ms p95 · ${r.corrupt} corrupt in total`,
+    `  Scanning: ${scans.perSec}/s · ${scans.p50.toFixed(0)} ms median · ${scans.p95.toFixed(0)} ms p95 · ${pct(scans.zoomed)} zoomed in on the code · ${r.corrupt} corrupt in total`,
     `  First code read ${r.firstCodeAt === undefined ? 'never' : `${((r.firstCodeAt - r.startedAt) / 1000).toFixed(1)} s after the camera started`}`,
   )
 

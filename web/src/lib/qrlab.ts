@@ -41,12 +41,16 @@ export class Receiver {
   segments: Segment[] = []
   scanMs: number[] = []
   scanTimes: number[] = []
+  scansTotal = 0
+  scansZoomed = 0
   corrupt = 0
   firstCodeAt?: number
 
   constructor(public startedAt: number) {}
 
-  scanned(ms: number, now: number) {
+  scanned(ms: number, now: number, zoomed = false) {
+    this.scansTotal++
+    if (zoomed) this.scansZoomed++
     this.scanMs.push(ms)
     if (this.scanMs.length > 300) this.scanMs.shift()
     this.scanTimes.push(now)
@@ -133,7 +137,7 @@ export class Receiver {
 
   scans() {
     const sorted = [...this.scanMs].sort((a, b) => a - b)
-    return { perSec: this.scanTimes.length, p50: pct(sorted, 0.5), p95: pct(sorted, 0.95) }
+    return { perSec: this.scanTimes.length, p50: pct(sorted, 0.5), p95: pct(sorted, 0.95), zoomed: this.scansTotal ? this.scansZoomed / this.scansTotal : 0 }
   }
 }
 
