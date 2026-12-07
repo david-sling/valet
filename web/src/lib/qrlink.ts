@@ -18,8 +18,8 @@ export function base45Encode(bytes: Uint8Array): string {
 }
 
 export function base45Decode(text: string): Uint8Array | null {
-  const out = new Uint8Array(Math.floor(text.length / 3) * 2 + (text.length % 3 === 2 ? 1 : 0))
   if (text.length % 3 === 1) return null
+  const out = new Uint8Array(Math.floor(text.length / 3) * 2 + (text.length % 3 === 2 ? 1 : 0))
   let o = 0
   for (let i = 0; i < text.length; i += 3) {
     const c = B45.indexOf(text[i])
@@ -54,21 +54,32 @@ export function payloadFor(seq: number, size: number): Uint8Array {
   return out
 }
 
-const HEADER = 11
+export type Kind = 'N' | 'S' | 'I' | 'H'
 
-export function encodeFrame(seq: number, fps: number, size: number): string {
-  return `V${String(fps).padStart(2, '0')}${String(seq).padStart(8, '0')}${base45Encode(payloadFor(seq, size))}`
+const HEADER = /^W(\d{2})(\d{8})([NSIH])(\d{3})/
+const pad = (n: number, w: number) => String(n).padStart(w, '0')
+
+export function encodeFrame(seq: number, fps: number, size: number, kind: Kind = 'N', block?: Uint8Array): string {
+  const b = block && block.length <= size && block.length < 1000 ? block : undefined
+  const len = b?.length ?? 0
+  const body = new Uint8Array(size)
+  if (b) body.set(b)
+  body.set(payloadFor(seq, size - len), len)
+  return `W${pad(fps, 2)}${pad(seq, 8)}${b ? kind : 'N'}${pad(len, 3)}${base45Encode(body)}`
 }
 
-export type Frame = { seq: number; fps: number; bytes: number; intact: boolean }
+export type Frame = { seq: number; fps: number; bytes: number; intact: boolean; kind: Kind; block: Uint8Array | null }
 
 export function decodeFrame(text: string): Frame | null {
-  if (text.length < HEADER || text[0] !== 'V' || !/^\d{10}$/.test(text.slice(1, HEADER))) return null
-  const fps = Number(text.slice(1, 3))
-  const seq = Number(text.slice(3, HEADER))
-  const data = base45Decode(text.slice(HEADER))
-  if (!data) return { seq, fps, bytes: 0, intact: false }
-  const want = payloadFor(seq, data.length)
-  const intact = data.every((b, i) => b === want[i])
-  return { seq, fps, bytes: data.length, intact }
+  const m = HEADER.exec(text)
+  if (!m) return null
+  const fps = Number(m[1])
+  const seq = Number(m[2])
+  const kind = m[3] as Kind
+  const len = Number(m[4])
+  const body = base45Decode(text.slice(m[0].length))
+  if (!body || body.length < len) return { seq, fps, bytes: 0, intact: false, kind, block: null }
+  const want = payloadFor(seq, body.length - len)
+  const intact = want.every((b, i) => b === body[len + i])
+  return { seq, fps, bytes: body.length, intact, kind, block: kind === 'N' ? null : body.slice(0, len) }
 }

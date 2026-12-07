@@ -3,7 +3,8 @@ import { createFileRoute } from '@tanstack/react-router'
 import { encode } from 'uqr'
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
 import wasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url'
-import { decodeFrame, encodeFrame } from '#/lib/qrlink'
+import { decodeFrame, encodeFrame, type Kind } from '#/lib/qrlink'
+import { Receiver, describeDevice, type Summary } from '#/lib/qrlab'
 import labCss from '../../lab.css?url'
 
 export const Route = createFileRoute('/lab/qr')({
@@ -14,32 +15,29 @@ export const Route = createFileRoute('/lab/qr')({
   component: QrLab,
 })
 
-type Role = 'show' | 'read'
-
 function QrLab() {
-  const [role, setRole] = useState<Role | null>(null)
-  if (role === 'show') return <Sender onBack={() => setRole(null)} />
-  if (role === 'read') return <Reader onBack={() => setRole(null)} />
+  const [started, setStarted] = useState(false)
+  if (started) return <TwoWay />
   return (
     <main className="lab lab-pick">
       <h1>QR link test</h1>
-      <p>Measures how fast data moves from one screen to another device's camera. Open this page on both devices and give each one a role.</p>
-      <button className="lab-big" onClick={() => setRole('show')}>
-        Show codes
-        <span>This screen faces the other device's camera</span>
-      </button>
-      <button className="lab-big" onClick={() => setRole('read')}>
-        Read codes
-        <span>This camera points at the other screen</span>
+      <p>
+        Open this page on both devices and start it on each. Each screen shows codes for the other device's camera while
+        its own camera reads the other screen, so both directions are measured at once.
+      </p>
+      <p>Prop the phone so its screen and front camera face the laptop, 20–40 cm away.</p>
+      <button className="lab-big" onClick={() => setStarted(true)}>
+        Start
+        <span>Turns on this device's camera</span>
       </button>
       <p className="lab-note">The camera only decodes codes on this device. No video leaves it.</p>
     </main>
   )
 }
 
-function useWakeLock(on: boolean) {
+function useWakeLock() {
   useEffect(() => {
-    if (!on || !('wakeLock' in navigator)) return
+    if (!('wakeLock' in navigator)) return
     let lock: WakeLockSentinel | null = null
     let gone = false
     const take = () => {
@@ -56,28 +54,151 @@ function useWakeLock(on: boolean) {
       document.removeEventListener('visibilitychange', take)
       lock?.release()
     }
-  }, [on])
+  }, [])
 }
 
-const SIZES = [100, 200, 300, 400, 600, 800, 1000, 1400]
+const SIZES = [100, 200, 300, 400, 600, 800, 1000, 1200, 1400]
 const RATES = [2, 4, 6, 8, 10, 12, 15, 20]
+const SCAN_WIDTHS = [640, 960, 1280, 1920]
+const HISTORY_SECONDS = 40
 
-function Sender({ onBack }: { onBack: () => void }) {
-  const [size, setSize] = useState(300)
+type Sent = { size: number; fps: number; ecc: string; version: number; modules: number; cssPx: number; devPx: number; seq: number }
+type Camera = { label: string; width?: number; height?: number; fps?: number }
+
+type PeerStats = {
+  k: string
+  d: number
+  u: number
+  s: number
+  l: number
+  g: number
+  c: number
+  a: number
+  b: number
+  sc: number
+  p5: number
+  p9: number
+  f?: number
+  v?: string
+  e?: string
+  m?: number
+  sw: number
+}
+type PeerInfo = { o: string; scr: string; cam: string; tx: { b: number; f: number; e: string; v: number; m: number; px: number } }
+type PeerHist = { k: string; h: number[] }
+type Peer = { stats?: PeerStats; info?: PeerInfo; hist?: PeerHist; at?: number; codesSeen: number }
+
+const enc = new TextEncoder()
+const dec = new TextDecoder()
+const r1 = (n: number) => Math.round(n * 10) / 10
+const r2 = (n: number) => Math.round(n * 100) / 100
+
+function cameraText(c: Camera | null) {
+  if (!c) return 'no camera'
+  const size = c.width && c.height ? ` ${c.width}×${c.height}` : ''
+  const fps = c.fps ? ` @${Math.round(c.fps)} fps` : ''
+  return `"${c.label || 'camera'}"${size}${fps}`
+}
+
+function screenText() {
+  return `${window.innerWidth}×${window.innerHeight} @${r2(window.devicePixelRatio || 1)}x`
+}
+
+function TwoWay() {
+  const [size, setSize] = useState(1000)
   const [fps, setFps] = useState(6)
   const [ecc, setEcc] = useState<'L' | 'M'>('L')
-  const [controls, setControls] = useState(true)
-  const [info, setInfo] = useState({ version: 0, modules: 0, seq: 0 })
+  const [scanWidth, setScanWidth] = useState(960)
+  const [cameraChoice, setCameraChoice] = useState('user')
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [notes, setNotes] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [, setTick] = useState(0)
+  const [runId, setRunId] = useState(0)
+
   const canvas = useRef<HTMLCanvasElement>(null)
-  useWakeLock(true)
+  const video = useRef<HTMLVideoElement>(null)
+  const receiver = useRef(new Receiver(performance.now()))
+  const peer = useRef<Peer>({ codesSeen: 0 })
+  const sent = useRef<Sent | null>(null)
+  const camera = useRef<Camera | null>(null)
+  const startedAt = useRef(Date.now())
+  useWakeLock()
+
+  useEffect(() => {
+    prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? wasmUrl : prefix + path) } })
+  }, [])
+
+  useEffect(() => {
+    receiver.current = new Receiver(performance.now())
+    peer.current = { codesSeen: 0 }
+    startedAt.current = Date.now()
+  }, [runId])
+
+  const statsBlock = (): Uint8Array | undefined => {
+    const r = receiver.current
+    const seg = r.current()
+    if (!seg) return undefined
+    const s = r.summary(seg, performance.now())
+    const scans = r.scans()
+    const block: PeerStats = {
+      k: `${s.size}x${s.fps}`,
+      d: r1(s.seconds),
+      u: s.codes,
+      s: s.span,
+      l: Math.round(s.missed * 1000),
+      g: s.longestGap,
+      c: s.corrupt,
+      a: r2(s.avg),
+      b: r2(s.best),
+      sc: scans.perSec,
+      p5: Math.round(scans.p50),
+      p9: Math.round(scans.p95),
+      f: r.firstCodeAt === undefined ? undefined : r1((r.firstCodeAt - r.startedAt) / 1000),
+      v: s.version,
+      e: s.ecc,
+      m: s.modulePx === undefined ? undefined : r1(s.modulePx),
+      sw: scanWidth,
+    }
+    return enc.encode(JSON.stringify(block))
+  }
+
+  const histBlock = (): Uint8Array | undefined => {
+    const r = receiver.current
+    const seg = r.current()
+    if (!seg) return undefined
+    const s = r.summary(seg, performance.now())
+    const h: PeerHist = { k: `${s.size}x${s.fps}`, h: s.series.slice(-HISTORY_SECONDS).map((x) => Math.round(x * 10)) }
+    return enc.encode(JSON.stringify(h))
+  }
+
+  const infoBlock = (): Uint8Array | undefined => {
+    const tx = sent.current
+    if (!tx) return undefined
+    const info: PeerInfo = {
+      o: describeDevice(navigator.userAgent),
+      scr: screenText(),
+      cam: cameraText(camera.current).slice(0, 60),
+      tx: { b: tx.size, f: tx.fps, e: tx.ecc, v: tx.version, m: tx.modules, px: r1(tx.cssPx) },
+    }
+    return enc.encode(JSON.stringify(info))
+  }
+
+  const blocks = useRef({ statsBlock, histBlock, infoBlock })
+  blocks.current = { statsBlock, histBlock, infoBlock }
 
   useEffect(() => {
     const el = canvas.current
     if (!el) return
     const ctx = el.getContext('2d')!
-    let seq = 0
+    let seq = sent.current?.seq ?? 0
     const draw = () => {
-      const qr = encode(encodeFrame(seq, fps, size), { ecc, border: 0 })
+      const turn = seq % 5
+      const kind: Kind = turn === 0 ? 'I' : turn === 2 ? 'H' : 'S'
+      const b = blocks.current
+      const block = kind === 'I' ? b.infoBlock() : kind === 'H' ? b.histBlock() : b.statsBlock()
+      const qr = encode(encodeFrame(seq, fps, size, kind, block), { ecc, border: 0 })
       const quiet = 3
       const total = qr.size + quiet * 2
       const dpr = window.devicePixelRatio || 1
@@ -93,7 +214,8 @@ function Sender({ onBack }: { onBack: () => void }) {
       ctx.fillStyle = '#000'
       for (let y = 0; y < qr.size; y++)
         for (let x = 0; x < qr.size; x++) if (qr.data[y][x]) ctx.fillRect((x + quiet) * px, (y + quiet) * px, px, px)
-      setInfo({ version: qr.version, modules: qr.size, seq })
+      const shown = el.getBoundingClientRect().width
+      sent.current = { size, fps, ecc, version: qr.version, modules: qr.size, cssPx: shown / total, devPx: px, seq }
       seq++
     }
     draw()
@@ -101,89 +223,24 @@ function Sender({ onBack }: { onBack: () => void }) {
     return () => clearInterval(t)
   }, [size, fps, ecc])
 
-  return (
-    <main className="lab lab-show" onClick={() => setControls((c) => !c)}>
-      <div className="lab-qr-wrap">
-        <canvas ref={canvas} className="lab-qr" />
-      </div>
-      {controls ? (
-        <div className="lab-bar" onClick={(e) => e.stopPropagation()}>
-          <button className="lab-link" onClick={onBack}>
-            ← Back
-          </button>
-          <label>
-            Bytes per code
-            <select value={size} onChange={(e) => setSize(Number(e.target.value))}>
-              {SIZES.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Codes per second
-            <select value={fps} onChange={(e) => setFps(Number(e.target.value))}>
-              {RATES.map((r) => (
-                <option key={r}>{r}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Error correction
-            <select value={ecc} onChange={(e) => setEcc(e.target.value as 'L' | 'M')}>
-              <option>L</option>
-              <option>M</option>
-            </select>
-          </label>
-          <span className="lab-meta">
-            Version {info.version} · {info.modules}×{info.modules} · sending {((size * fps) / 1024).toFixed(1)} KB/s · #{info.seq}
-          </span>
-          <span className="lab-meta">Tap the code to hide these controls.</span>
-        </div>
-      ) : null}
-    </main>
-  )
-}
-
-type Stats = {
-  rate: number
-  loss: number
-  decoded: number
-  bad: number
-  scanMs: number
-  scansPerSec: number
-  bytes: number
-  sentFps: number
-  best: number
-}
-
-const WINDOW_MS = 5000
-const SCAN_WIDTHS = [640, 960, 1280, 1920]
-
-function Reader({ onBack }: { onBack: () => void }) {
-  const video = useRef<HTMLVideoElement>(null)
-  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([])
-  const [camera, setCamera] = useState<string>('user')
-  const [scanWidth, setScanWidth] = useState(960)
-  const [error, setError] = useState<string | null>(null)
-  const [stats, setStats] = useState<Stats | null>(null)
-  const [copied, setCopied] = useState(false)
-  useWakeLock(true)
-
-  useEffect(() => {
-    prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? wasmUrl : prefix + path) } })
-  }, [])
-
   useEffect(() => {
     let stream: MediaStream | null = null
     let stopped = false
-    const video_ = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }
-    const which = camera === 'user' || camera === 'environment' ? { facingMode: camera } : { deviceId: { exact: camera } }
+    const which = cameraChoice === 'user' || cameraChoice === 'environment' ? { facingMode: cameraChoice } : { deviceId: { exact: cameraChoice } }
+    if (!navigator.mediaDevices) {
+      setError('This browser gives this page no camera. Open it in Safari or Chrome over https.')
+      return
+    }
     navigator.mediaDevices
-      ?.getUserMedia({ video: { ...video_, ...which }, audio: false })
+      .getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }, ...which }, audio: false })
       .then(async (s) => {
         if (stopped) return s.getTracks().forEach((t) => t.stop())
         stream = s
         setError(null)
+        const track = s.getVideoTracks()[0]
+        const st = track.getSettings()
+        camera.current = { label: track.label, width: st.width, height: st.height, fps: st.frameRate }
+        if (receiver.current.firstCodeAt === undefined) receiver.current.startedAt = performance.now()
         const el = video.current!
         el.srcObject = s
         await el.play().catch(() => undefined)
@@ -193,33 +250,22 @@ function Reader({ onBack }: { onBack: () => void }) {
       .catch((e: Error) =>
         setError(e.name === 'NotAllowedError' ? 'Camera access is blocked. Allow it for this site in the browser settings, then reload.' : `${e.name}: ${e.message}`),
       )
-    if (!navigator.mediaDevices) setError('This browser gives this page no camera. Open it in Safari or Chrome over https.')
     return () => {
       stopped = true
       stream?.getTracks().forEach((t) => t.stop())
     }
-  }, [camera])
+  }, [cameraChoice])
 
   useEffect(() => {
     const el = video.current
     if (!el) return
     const work = document.createElement('canvas')
     const ctx = work.getContext('2d', { willReadFrequently: true })!
-    const seen = new Map<number, { at: number; bytes: number }>()
-    let decoded = 0
-    let bad = 0
-    let scans: number[] = []
-    let scanMs = 0
-    let lastBytes = 0
-    let sentFps = 0
-    let best = 0
     let stopped = false
-
     const next = (fn: () => void) => {
       if ('requestVideoFrameCallback' in el) el.requestVideoFrameCallback(() => fn())
       else setTimeout(fn, 16)
     }
-
     const scan = async () => {
       if (stopped) return
       if (el.readyState >= 2 && el.videoWidth) {
@@ -240,66 +286,51 @@ function Reader({ onBack }: { onBack: () => void }) {
             maxNumberOfSymbols: 1,
           })
           const now = performance.now()
-          scanMs = scanMs ? scanMs * 0.8 + (now - t0) * 0.2 : now - t0
-          scans.push(now)
-          for (const r of found) {
-            const f = decodeFrame(r.text)
+          const r = receiver.current
+          r.scanned(now - t0, now)
+          for (const hit of found) {
+            const f = decodeFrame(hit.text)
             if (!f) continue
-            if (!f.intact) bad++
-            else if (!seen.has(f.seq)) {
-              seen.set(f.seq, { at: now, bytes: f.bytes })
-              decoded++
-              lastBytes = f.bytes
-              sentFps = f.fps
-            }
+            const p = hit.position
+            const side = Math.hypot(p.topRight.x - p.topLeft.x, p.topRight.y - p.topLeft.y)
+            const modules = hit.version ? 17 + 4 * Number(hit.version) : 0
+            r.got(f, { version: hit.version, ecc: hit.ecLevel, modulePx: modules ? (side * (el.videoWidth / w)) / modules : undefined }, now)
+            if (f.intact && f.block) readBlock(f.kind, f.block, peer.current)
           }
         } catch {}
       }
       next(scan)
     }
     next(scan)
-
-    const tick = setInterval(() => {
-      const now = performance.now()
-      scans = scans.filter((t) => now - t < 1000)
-      let bytes = 0
-      let lo = Infinity
-      let hi = -Infinity
-      let n = 0
-      for (const [seq, v] of seen) {
-        if (now - v.at > WINDOW_MS) {
-          seen.delete(seq)
-          continue
-        }
-        bytes += v.bytes
-        lo = Math.min(lo, seq)
-        hi = Math.max(hi, seq)
-        n++
-      }
-      const rate = bytes / (WINDOW_MS / 1000) / 1024
-      best = Math.max(best, rate)
-      const loss = n > 1 ? 1 - n / (hi - lo + 1) : 0
-      setStats({ rate, loss, decoded, bad, scanMs, scansPerSec: scans.length, bytes: lastBytes, sentFps, best })
-    }, 250)
-
+    const tick = setInterval(() => setTick((t) => t + 1), 250)
     return () => {
       stopped = true
       clearInterval(tick)
     }
   }, [scanWidth])
 
-  const summary = stats
-    ? [
-        `QR link test · ${navigator.userAgent}`,
-        `camera ${cameras.find((c) => c.deviceId === camera)?.label || camera}, scan width ${scanWidth}`,
-        `sender ${stats.bytes} B × ${stats.sentFps}/s`,
-        `received ${stats.rate.toFixed(2)} KB/s (best ${stats.best.toFixed(2)}), loss ${(stats.loss * 100).toFixed(0)}%`,
-        `scans ${stats.scansPerSec}/s at ${stats.scanMs.toFixed(0)} ms, frames ${stats.decoded}, corrupt ${stats.bad}`,
-      ].join('\n')
-    : ''
+  const now = performance.now()
+  const r = receiver.current
+  const p = peer.current
+  const inRate = r.rateNow(now)
+  const seg = r.current()
+  const peerLive = p.at !== undefined && now - p.at < 3000
+  const offered = (size * fps) / 1024
+
+  const report = () =>
+    buildReport({
+      r,
+      p,
+      now: performance.now(),
+      notes,
+      sent: sent.current,
+      camera: camera.current,
+      scanWidth,
+      startedAt: startedAt.current,
+    })
 
   const copy = () => {
-    navigator.clipboard?.writeText(summary).then(
+    navigator.clipboard?.writeText(report()).then(
       () => {
         setCopied(true)
         setTimeout(() => setCopied(false), 1500)
@@ -309,52 +340,191 @@ function Reader({ onBack }: { onBack: () => void }) {
   }
 
   return (
-    <main className="lab lab-read">
-      <video ref={video} className="lab-video" playsInline muted />
+    <main className="lab lab-duo">
+      <div className="lab-qr-wrap">
+        <canvas ref={canvas} className="lab-qr" />
+      </div>
       <div className="lab-panel">
-        <button className="lab-link" onClick={onBack}>
-          ← Back
-        </button>
         {error ? <p className="lab-error">{error}</p> : null}
-        <div className="lab-rate">
-          <strong>{stats ? stats.rate.toFixed(2) : '–'}</strong> KB/s
+        <div className="lab-dirs">
+          <div>
+            <span className="lab-dir">Reading here</span>
+            <span>
+              <strong>{inRate.toFixed(2)}</strong> KB/s
+            </span>
+            <span className="lab-sub">{seg ? `${seg.size} B × ${seg.fps}/s · ${seg.seqs.size} codes` : 'no code seen yet'}</span>
+          </div>
+          <div>
+            <span className="lab-dir">Other side reading</span>
+            <span>
+              <strong>{p.stats ? p.stats.a.toFixed(2) : '–'}</strong> KB/s avg
+            </span>
+            <span className="lab-sub">
+              {p.stats ? `${(p.stats.l / 10).toFixed(1)}% missed · ${p.stats.u} codes` : 'nothing heard back yet'}
+              {p.at !== undefined && !peerLive ? ' · lost sight' : ''}
+            </span>
+          </div>
         </div>
-        <dl className="lab-stats">
-          <dt>Best</dt>
-          <dd>{stats ? `${stats.best.toFixed(2)} KB/s` : '–'}</dd>
-          <dt>Missed codes</dt>
-          <dd>{stats ? `${(stats.loss * 100).toFixed(0)}%` : '–'}</dd>
-          <dt>Sender</dt>
-          <dd>{stats?.bytes ? `${stats.bytes} B × ${stats.sentFps}/s` : 'no code seen yet'}</dd>
-          <dt>Scans</dt>
-          <dd>{stats ? `${stats.scansPerSec}/s · ${stats.scanMs.toFixed(0)} ms each` : '–'}</dd>
-          <dt>Codes read</dt>
-          <dd>{stats ? `${stats.decoded}${stats.bad ? ` · ${stats.bad} corrupt` : ''}` : '–'}</dd>
-        </dl>
-        <label>
-          Camera
-          <select value={camera} onChange={(e) => setCamera(e.target.value)}>
-            <option value="user">Front</option>
-            <option value="environment">Back</option>
-            {cameras.map((c, i) => (
-              <option key={c.deviceId || i} value={c.deviceId}>
-                {c.label || `Camera ${i + 1}`}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Scan width
-          <select value={scanWidth} onChange={(e) => setScanWidth(Number(e.target.value))}>
-            {SCAN_WIDTHS.map((w) => (
-              <option key={w}>{w}</option>
-            ))}
-          </select>
-        </label>
-        <button className="lab-copy" onClick={copy} disabled={!stats}>
-          {copied ? 'Copied' : 'Copy results'}
-        </button>
+        <video ref={video} className="lab-video" playsInline muted />
+        <details className="lab-settings">
+          <summary>
+            Settings · showing {size} B × {fps}/s ({offered.toFixed(1)} KB/s)
+          </summary>
+          <label>
+            Bytes per code
+            <select value={size} onChange={(e) => setSize(Number(e.target.value))}>
+              {SIZES.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Codes per second
+            <select value={fps} onChange={(e) => setFps(Number(e.target.value))}>
+              {RATES.map((x) => (
+                <option key={x}>{x}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Error correction
+            <select value={ecc} onChange={(e) => setEcc(e.target.value as 'L' | 'M')}>
+              <option>L</option>
+              <option>M</option>
+            </select>
+          </label>
+          <label>
+            Camera
+            <select value={cameraChoice} onChange={(e) => setCameraChoice(e.target.value)}>
+              <option value="user">Front</option>
+              <option value="environment">Back</option>
+              {cameras.map((c, i) => (
+                <option key={c.deviceId || i} value={c.deviceId}>
+                  {c.label || `Camera ${i + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Scan width
+            <select value={scanWidth} onChange={(e) => setScanWidth(Number(e.target.value))}>
+              {SCAN_WIDTHS.map((w) => (
+                <option key={w}>{w}</option>
+              ))}
+            </select>
+          </label>
+          <span className="lab-meta">
+            QR version {sent.current?.version ?? '–'} · {sent.current?.modules ?? '–'} modules · {sent.current ? r1(sent.current.cssPx) : '–'} px each
+          </span>
+        </details>
+        <textarea
+          className="lab-notes"
+          placeholder="Notes for the report: distance, lighting, which phone and laptop"
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          rows={2}
+        />
+        <div className="lab-actions">
+          <button className="lab-copy" onClick={copy}>
+            {copied ? 'Copied' : 'Copy report'}
+          </button>
+          <button className="lab-reset" onClick={() => setRunId((n) => n + 1)}>
+            Reset
+          </button>
+        </div>
       </div>
     </main>
   )
+}
+
+function readBlock(kind: Kind, block: Uint8Array, peer: Peer) {
+  try {
+    const data = JSON.parse(dec.decode(block))
+    if (kind === 'S') peer.stats = data
+    else if (kind === 'I') peer.info = data
+    else if (kind === 'H') peer.hist = data
+    peer.at = performance.now()
+    peer.codesSeen++
+  } catch {}
+}
+
+type ReportInput = {
+  r: Receiver
+  p: Peer
+  now: number
+  notes: string
+  sent: Sent | null
+  camera: Camera | null
+  scanWidth: number
+  startedAt: number
+}
+
+function pct(x: number) {
+  return `${(x * 100).toFixed(1)}%`
+}
+
+function series(xs: number[]) {
+  return xs.length ? xs.map((x) => x.toFixed(1)).join(' ') : '(under a second)'
+}
+
+function segmentLines(s: Summary) {
+  const qr = [s.ecc ? `ECC ${s.ecc}` : null, s.version ? `QR v${s.version} (${17 + 4 * Number(s.version)} modules)` : null].filter(Boolean).join(', ')
+  return [
+    `  ${s.size} B × ${s.fps}/s${qr ? `, ${qr}` : ''}, offered ${((s.size * s.fps) / 1024).toFixed(2)} KB/s`,
+    `    ${s.seconds.toFixed(1)} s · ${s.codes} of ${s.span} codes (${pct(s.missed)} missed) · longest gap ${s.longestGap} · ${s.corrupt} corrupt`,
+    `    avg ${s.avg.toFixed(2)} KB/s · best ${s.best ? `${s.best.toFixed(2)} KB/s over 5 s` : 'n/a (run under 5 s)'}${s.modulePx ? ` · ${s.modulePx.toFixed(1)} camera px per module` : ''}`,
+    `    KB/s each second: ${series(s.series)}`,
+  ]
+}
+
+function buildReport({ r, p, now, notes, sent, camera, scanWidth, startedAt }: ReportInput) {
+  const scans = r.scans()
+  const ran = Math.round((Date.now() - startedAt) / 1000)
+  const lines = [
+    'Valet QR link test · two-way report',
+    `${new Date().toLocaleString()} · this page open ${Math.floor(ran / 60)}m ${ran % 60}s`,
+  ]
+  if (notes.trim()) lines.push(`Notes: ${notes.trim()}`)
+  lines.push(
+    '',
+    'Devices',
+    `  This device: ${describeDevice(navigator.userAgent)} · screen ${screenText()} · camera ${cameraText(camera)} · scan width ${scanWidth}`,
+    `    ${navigator.userAgent}`,
+    p.info
+      ? `  Other device: ${p.info.o} · screen ${p.info.scr} · camera ${p.info.cam} · scan width ${p.stats?.sw ?? '?'}`
+      : '  Other device: not heard from yet',
+  )
+  if (p.at !== undefined) lines.push(`    last heard ${((now - p.at) / 1000).toFixed(1)} s ago`)
+
+  lines.push('', 'Other device → this device (read here)')
+  if (!r.segments.length) lines.push('  No codes read yet.')
+  for (const seg of r.segments) lines.push(...segmentLines(r.summary(seg, now)))
+  lines.push(
+    `  Scanning: ${scans.perSec}/s · ${scans.p50.toFixed(0)} ms median · ${scans.p95.toFixed(0)} ms p95 · ${r.corrupt} corrupt in total`,
+    `  First code read ${r.firstCodeAt === undefined ? 'never' : `${((r.firstCodeAt - r.startedAt) / 1000).toFixed(1)} s after the camera started`}`,
+  )
+
+  lines.push('', 'This device → other device (as the other device reports it, current settings only)')
+  const st = p.stats
+  if (!st) lines.push('  Nothing heard back yet: the other device has not read codes from this screen and shown its own.')
+  else {
+    const [b, f] = st.k.split('x').map(Number)
+    const qr = [st.e ? `ECC ${st.e}` : null, st.v ? `QR v${st.v}` : null].filter(Boolean).join(', ')
+    lines.push(
+      `  ${b} B × ${f}/s${qr ? `, ${qr}` : ''}, offered ${((b * f) / 1024).toFixed(2)} KB/s`,
+      `    ${st.d.toFixed(1)} s · ${st.u} of ${st.s} codes (${(st.l / 10).toFixed(1)}% missed) · longest gap ${st.g} · ${st.c} corrupt`,
+      `    avg ${st.a.toFixed(2)} KB/s · best ${st.b ? `${st.b.toFixed(2)} KB/s over 5 s` : 'n/a (run under 5 s)'}${st.m ? ` · ${st.m} camera px per module` : ''}`,
+    )
+    if (p.hist && p.hist.k === st.k) lines.push(`    KB/s each second (last ${p.hist.h.length}): ${series(p.hist.h.map((x) => x / 10))}`)
+    lines.push(`  Scanning there: ${st.sc}/s · ${st.p5} ms median · ${st.p9} ms p95${st.f !== undefined ? ` · first code ${st.f} s after its camera started` : ''}`)
+  }
+
+  if (sent) {
+    lines.push(
+      '',
+      'Shown on this screen now',
+      `  ${sent.size} B × ${sent.fps}/s, ECC ${sent.ecc}, QR v${sent.version} (${sent.modules} modules), ${sent.cssPx.toFixed(1)} px per module (${sent.devPx} device px), code #${sent.seq}`,
+    )
+  }
+  return lines.join('\n')
 }
