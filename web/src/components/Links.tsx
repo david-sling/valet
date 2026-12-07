@@ -108,7 +108,7 @@ export function InstallSkill({ skill, mcp = true }: { skill: string; mcp?: boole
       </p>
       {mcp && (
         <p className="install-then">
-          No shell? Add <code>{new URL('/mcp', skill).href}</code> as an MCP connector.
+          No shell? Add <code className="is-url">{new URL('/mcp', skill).href}</code> as an MCP connector.
         </p>
       )}
     </div>

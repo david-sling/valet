@@ -154,6 +154,7 @@ a { color: inherit; }
 .codeblock pre .sigil { color: rgba(255, 255, 255, 0.4); user-select: none; }
 .install-then { margin: 0; font-size: 15px; color: var(--ink-2); }
 .install-then code { white-space: nowrap; padding: 3px 8px; border-radius: 6px; background: rgba(21, 22, 26, 0.06); font: 500 14px/1.4 var(--mono); color: var(--ink); }
+.install-then code.is-url { white-space: normal; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 
 
 
