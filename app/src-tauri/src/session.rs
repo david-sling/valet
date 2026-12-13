@@ -25,6 +25,13 @@ const MAX_GRANTS: usize = 200;
 const PAGE: usize = 64 * 1024;
 // The relay takes a sealed log up to 2 MB. A longer one still reaches the local record; the agent gets nothing.
 const RELAY_LOG: usize = 2 * 1024 * 1024;
+const QUIET_AFTER: Duration = Duration::from_secs(120);
+const QUIET_EVERY: Duration = Duration::from_secs(5);
+
+// A held poll keeps a server function running, so a quiet session asks briefly every few seconds instead
+fn inbox_pace(quiet: Duration) -> (Duration, u32) {
+    if quiet < QUIET_AFTER { (Duration::ZERO, 50) } else { (QUIET_EVERY, 0) }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -826,11 +833,16 @@ impl Manager {
         };
         let mut after = 0;
         let mut backoff = Duration::from_secs(1);
+        let mut active = Instant::now();
         loop {
             let ends_at = self.lock().sessions.get(&id).and_then(|s| s.view.ends_at).unwrap_or(0);
             let left = Duration::from_millis((ends_at - now_ms()).max(0) as u64);
+            let (pause, wait) = inbox_pace(active.elapsed());
             let reply = tokio::select! {
-                r = self.relay.inbox(&id, &token, after, 50) => r,
+                r = async {
+                    tokio::time::sleep(pause).await;
+                    self.relay.inbox(&id, &token, after, wait).await
+                } => r,
                 _ = tokio::time::sleep(left) => {
                     self.close(&id, Phase::Ended, Some("time".into()));
                     let _ = self.relay.end(&id, &token).await;
@@ -850,6 +862,9 @@ impl Manager {
                         if let Some(s) = self.lock().sessions.get_mut(&id) {
                             s.view.ends_at = Some(at);
                         }
+                    }
+                    if inbox.actions.iter().any(|a| a.seq > after) {
+                        active = Instant::now();
                     }
                     for a in inbox.actions {
                         after = after.max(a.seq);
@@ -1352,6 +1367,13 @@ fn quiet(tool: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_session_stops_holding_the_poll() {
+        assert_eq!(inbox_pace(Duration::ZERO), (Duration::ZERO, 50));
+        assert_eq!(inbox_pace(QUIET_AFTER - Duration::from_secs(1)), (Duration::ZERO, 50));
+        assert_eq!(inbox_pace(QUIET_AFTER), (QUIET_EVERY, 0));
+    }
 
     struct Agent {
         http: reqwest::Client,
